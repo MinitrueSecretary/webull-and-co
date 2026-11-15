@@ -21,7 +21,6 @@ from __future__ import annotations
 
 import inspect
 import logging
-from abc import ABC, abstractmethod
 from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime
 from decimal import Decimal
@@ -166,10 +165,11 @@ class StrategyContext:
         self._now = timestamp
 
 
-class Strategy(ABC):
+class Strategy:
     """Base class for trading strategies.
 
-    Subclasses must implement :meth:`on_bar`. The other hooks are optional.
+    Override :meth:`on_bar` for per-symbol logic, or :meth:`on_bars` to see every
+    symbol at one timestamp together. The other hooks are optional.
 
     Attributes:
         name: Human-readable identifier, used in logs.
@@ -236,13 +236,16 @@ class Strategy(ABC):
             history: Historical bars per symbol, oldest first.
         """
 
-    @abstractmethod
     def on_bar(self, bar: Bar, ctx: StrategyContext) -> list[Signal]:
-        """React to a closed bar.
+        """React to a closed bar of one symbol.
 
-        Called once per closed bar per symbol, in time order. Implementations
-        should be pure with respect to everything except their own indicator
-        state — no I/O, no order submission, no sleeping.
+        Per-symbol strategies override this. It is called by the default
+        :meth:`on_bars`, once per closed bar per symbol, in time order.
+        Implementations should be pure with respect to everything except their own
+        indicator state — no I/O, no order submission, no sleeping.
+
+        A cross-sectional strategy overrides :meth:`on_bars` instead and can leave
+        this alone; the default returns no signals.
 
         Args:
             bar: The bar that just closed.
@@ -251,6 +254,29 @@ class Strategy(ABC):
         Returns:
             Zero or more signals. An empty list means "do nothing".
         """
+        return []
+
+    def on_bars(self, bars: Mapping[str, Bar], ctx: StrategyContext) -> list[Signal]:
+        """React to every symbol's closed bar for one timestamp at once.
+
+        Override this to rank or compare symbols against each other. The engine
+        marks all of the batch's bars and applies all resulting fills before
+        calling, so equity and positions are consistent across symbols.
+
+        A symbol missing from ``bars`` had no bar at this timestamp (holiday,
+        halt, not yet listed); implementations must tolerate that.
+
+        The default feeds each bar to :meth:`on_bar` and concatenates the
+        signals, so per-symbol strategies need not know this hook exists.
+
+        Args:
+            bars: The bar for each symbol that has one at this timestamp.
+            ctx: Read-only view of portfolio and parameters.
+
+        Returns:
+            Zero or more signals.
+        """
+        return [signal for bar in bars.values() for signal in self.on_bar(bar, ctx)]
 
     def on_fill(self, fill: Fill, ctx: StrategyContext) -> None:
         """React to one of this strategy's orders executing.

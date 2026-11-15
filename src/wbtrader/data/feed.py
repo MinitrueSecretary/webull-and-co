@@ -8,7 +8,8 @@ replay history through the exact same engine loop.
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
+from itertools import groupby
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 from wbtrader.data.polling import PollingFeed
@@ -68,6 +69,41 @@ class MarketDataFeed(Protocol):
         Must be safe to call from another thread and safe to call twice.
         """
         ...
+
+
+@runtime_checkable
+class BatchingFeed(Protocol):
+    """A feed that can say exactly when a timestamp is complete.
+
+    Cross-sectional strategies need every symbol's bar for a date before they can
+    rank. A feed that knows its whole cross-section (a replay, or one polling round
+    covering all symbols) yields it as one batch.
+    """
+
+    def stream_batches(self) -> Iterator[list[Bar]]:
+        """Yield one list of bars per timestamp, in time order.
+
+        Yields:
+            Bars sharing a timestamp, one per symbol that has a bar then.
+        """
+        ...
+
+
+def group_by_timestamp(bars: Iterable[Bar]) -> Iterator[list[Bar]]:
+    """Group a time-ordered bar stream into one list per timestamp.
+
+    A batch is flushed when a later timestamp appears or the stream ends. On a
+    live stream that means the last timestamp is only released when the next one
+    starts, so a feed that can do better should implement :class:`BatchingFeed`.
+
+    Args:
+        bars: Bars in non-decreasing timestamp order.
+
+    Yields:
+        Bars sharing a timestamp.
+    """
+    for _, group in groupby(bars, key=lambda bar: bar.timestamp):
+        yield list(group)
 
 
 def build_feed(

@@ -3,13 +3,14 @@
 Wires the pieces together and owns everything the strategy deliberately does not:
 sizing, order construction, risk checks, fill accounting and shutdown.
 
-Per bar, in order:
+Per batch of bars (all bars sharing one timestamp; a single bar on feeds that
+cannot say when a timestamp is complete), in order:
 
-1. mark the portfolio and let the broker fill anything resting;
-2. drain fills and apply them to the portfolio, then notify the strategy;
-3. re-check the daily loss limit, which can trip the kill switch on a mark alone;
-4. ask the strategy for signals;
-5. turn each signal into an order, risk-check it, and submit it.
+1. for each bar, mark the portfolio, let the broker fill anything resting, and
+   apply the resulting fills, notifying the strategy;
+2. re-check the daily loss limit, which can trip the kill switch on a mark alone;
+3. ask the strategy for signals, once, with every bar in the batch;
+4. turn each signal into an order, risk-check it, and submit it.
 
 Fills are applied *before* signals are generated so a strategy always sees the
 position its previous order produced. Getting that order wrong is how a strategy
@@ -21,7 +22,7 @@ from __future__ import annotations
 import logging
 import signal as signal_module
 import threading
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from decimal import Decimal
 from types import FrameType
 
@@ -31,7 +32,7 @@ from wbtrader.core.config import AppConfig
 from wbtrader.core.enums import OrderType, Side, SignalAction
 from wbtrader.core.errors import OrderRejectedError
 from wbtrader.core.models import ZERO, Bar, OrderRequest, Signal
-from wbtrader.data.feed import MarketDataFeed
+from wbtrader.data.feed import BatchingFeed, MarketDataFeed, group_by_timestamp
 from wbtrader.strategy.base import Strategy, StrategyContext
 from wbtrader.trading.portfolio import Portfolio
 from wbtrader.trading.risk import RiskManager
@@ -50,7 +51,7 @@ class TradingEngine:
         broker: Broker,
         portfolio: Portfolio,
         config: AppConfig,
-        on_bar_processed: Callable[[Bar, Portfolio], None] | None = None,
+        on_batch_processed: Callable[[Sequence[Bar], Portfolio], None] | None = None,
     ) -> None:
         """Initialise the engine.
 
@@ -60,9 +61,10 @@ class TradingEngine:
             broker: Execution backend.
             portfolio: Position and P&L accounting.
             config: Application configuration.
-            on_bar_processed: Optional observer invoked after each bar is fully
-                processed. The backtester uses it to sample the equity curve,
-                which is why it can share this loop rather than reimplement it.
+            on_batch_processed: Optional observer invoked after each batch of bars
+                is fully processed. The backtester uses it to sample the equity
+                curve once per timestamp, which is why it can share this loop
+                rather than reimplement it.
         """
         self._strategy = strategy
         self._feed = feed
@@ -71,7 +73,7 @@ class TradingEngine:
         self._config = config
         self._risk = RiskManager(config.risk, portfolio)
         self._ctx = StrategyContext(portfolio, {}, symbols=feed.symbols)
-        self._on_bar_processed = on_bar_processed
+        self._on_batch_processed = on_batch_processed
         self._stop_event = threading.Event()
         self._last_price: dict[str, Decimal] = {}
         self._bars_processed = 0
@@ -131,10 +133,10 @@ class TradingEngine:
         )
 
         try:
-            for bar in self._feed.stream():
+            for batch in self._batches():
                 if self._stop_event.is_set():
                     break
-                self.process_bar(bar)
+                self.process_batch(batch)
                 if self._risk.is_halted:
                     self._on_kill_switch()
                     break
@@ -142,6 +144,24 @@ class TradingEngine:
             logger.info('Interrupted; shutting down')
         finally:
             self.shutdown()
+
+    def _batches(self) -> Iterator[list[Bar]]:
+        """Return the feed's bars grouped by timestamp.
+
+        Uses the feed's own batching when it has one. Otherwise falls back to
+        grouping the plain stream, which releases a timestamp only when the next
+        one begins, so a cross-sectional strategy acts a bar late on such a feed.
+        """
+        if isinstance(self._feed, BatchingFeed):
+            return self._feed.stream_batches()
+        if type(self._strategy).on_bars is not Strategy.on_bars:
+            logger.warning(
+                'Feed %s cannot signal when a timestamp is complete; %s will act on each '
+                'timestamp only once the next one arrives',
+                type(self._feed).__name__,
+                self._strategy.name,
+            )
+        return group_by_timestamp(self._feed.stream())
 
     def _warm_up(self) -> None:
         """Load history, sync live positions, and prime the strategy."""
@@ -201,34 +221,52 @@ class TradingEngine:
     # ----------------------------------------------------------------- #
 
     def process_bar(self, bar: Bar) -> None:
-        """Run one full cycle for a closed bar.
+        """Run one full cycle for a single closed bar.
+
+        Equivalent to :meth:`process_batch` with a one-bar batch.
+
+        Args:
+            bar: The bar that just closed.
+        """
+        self.process_batch([bar])
+
+    def process_batch(self, bars: Sequence[Bar]) -> None:
+        """Run one full cycle for the closed bars of one timestamp.
 
         Exposed separately from :meth:`run` so the backtester can drive the exact
         same logic from a list of historical bars.
 
         Args:
-            bar: The bar that just closed.
+            bars: Bars sharing a timestamp, one per symbol that has a bar then.
         """
-        self._bars_processed += 1
+        if not bars:
+            return
+        self._bars_processed += len(bars)
         self._risk.roll_day_if_needed()
-        self._mark(bar.symbol, bar.close)
-        self._ctx.set_now(bar.timestamp)
 
-        # The broker fills resting orders against this bar before the strategy
-        # runs, so the strategy sees the position its last order produced.
-        self._broker.on_bar(bar)
-        self._drain_fills()
+        # Every bar is marked, and the broker fills resting orders against it,
+        # before the strategy runs, so it sees the positions its last orders
+        # produced and equity that reflects the whole cross-section.
+        for bar in bars:
+            self._mark(bar.symbol, bar.close)
+            self._broker.on_bar(bar)
+            self._drain_fills()
+        self._ctx.set_now(bars[0].timestamp)
 
-        # A losing mark can trip the kill switch even on a bar where the strategy
-        # would not have traded, so this runs before signals are requested.
-        signals = self._strategy.on_bar(bar, self._ctx) if self._risk.check_daily_loss() else []
+        # A losing mark can trip the kill switch even on a batch where the
+        # strategy would not have traded, so this runs before signals are requested.
+        signals = (
+            self._strategy.on_bars({bar.symbol: bar for bar in bars}, self._ctx)
+            if self._risk.check_daily_loss()
+            else []
+        )
         if signals:
             self._risk.set_open_order_count(len(self._broker.open_orders()))
             for trade_signal in signals:
-                self._handle_signal(trade_signal, bar)
+                self._handle_signal(trade_signal)
 
-        if self._on_bar_processed is not None:
-            self._on_bar_processed(bar, self._portfolio)
+        if self._on_batch_processed is not None:
+            self._on_batch_processed(bars, self._portfolio)
 
     def _drain_fills(self) -> None:
         """Apply new executions to the portfolio and notify the strategy."""
@@ -245,13 +283,16 @@ class TradingEngine:
     # Signal -> order
     # ----------------------------------------------------------------- #
 
-    def _handle_signal(self, trade_signal: Signal, bar: Bar) -> None:
+    def _handle_signal(self, trade_signal: Signal) -> None:
         """Size, risk-check and submit the order a signal implies."""
-        request = self._build_order(trade_signal, bar)
+        reference = self._last_price.get(trade_signal.symbol)
+        if reference is None:
+            logger.warning('Ignoring signal on %s: no price seen yet', trade_signal.symbol)
+            return
+        request = self._build_order(trade_signal, reference)
         if request is None:
             return
 
-        reference = self._last_price.get(request.symbol, bar.close)
         decision = self._risk.check(request, reference)
         if not decision.approved:
             self._orders_rejected += 1
@@ -275,7 +316,7 @@ class TradingEngine:
         self._orders_submitted += 1
         self._risk.record_submission()
 
-    def _build_order(self, trade_signal: Signal, bar: Bar) -> OrderRequest | None:
+    def _build_order(self, trade_signal: Signal, reference: Decimal) -> OrderRequest | None:
         """Translate a signal into a concrete order.
 
         Returns ``None`` when the signal implies no change — for example an exit
@@ -284,7 +325,7 @@ class TradingEngine:
 
         Args:
             trade_signal: The strategy's intent.
-            bar: The bar that produced it, used for pricing.
+            reference: Latest price of the symbol, used for limit pricing.
 
         Returns:
             The order to submit, or ``None`` if nothing needs doing.
@@ -316,7 +357,7 @@ class TradingEngine:
             if configured is OrderType.LIMIT:
                 order_type = OrderType.LIMIT
                 limit_price = limit_price_for(
-                    bar.close,
+                    reference,
                     is_buy=side is Side.BUY,
                     offset_bps=self._config.execution.limit_offset_bps,
                 )

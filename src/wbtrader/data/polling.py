@@ -20,6 +20,7 @@ import logging
 import threading
 from collections.abc import Iterator, Sequence
 from datetime import timedelta
+from itertools import groupby
 
 from wbtrader.api.client import WebullClient
 from wbtrader.core.config import DataConfig
@@ -92,6 +93,18 @@ class PollingFeed:
 
         Yields:
             Closed bars in time order, de-duplicated across polls.
+        """
+        for batch in self.stream_batches():
+            yield from batch
+
+    def stream_batches(self) -> Iterator[list[Bar]]:
+        """Poll for new bars, yielding one batch per timestamp per poll round.
+
+        One round fetches every symbol, so a timestamp's batch is complete as
+        soon as the round returns; nothing waits for a later bar.
+
+        Yields:
+            Closed bars sharing a timestamp, in time order.
 
         Raises:
             WebullAPIError: If polling fails repeatedly, which indicates a
@@ -102,7 +115,8 @@ class PollingFeed:
 
         while not self._stop_event.is_set():
             try:
-                yield from self._poll_once()
+                for _, group in groupby(self._poll_once(), key=lambda bar: bar.timestamp):
+                    yield list(group)
                 failures = 0
             except WebullAPIError as exc:
                 failures += 1

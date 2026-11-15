@@ -14,8 +14,10 @@ Two properties keep the numbers honest:
 * :class:`~wbtrader.broker.paper_broker.PaperBroker` fills against the *next*
   bar, never the one that produced the signal.
 
-Bars from multiple symbols are merged into one chronological stream, matching
-what a live multi-symbol feed produces. Interleaving matters: a portfolio-level
+Bars from multiple symbols are merged into one chronological stream and replayed
+one timestamp at a time, matching what a live multi-symbol feed produces. The
+equity curve gets one point per timestamp, so annualised statistics do not scale
+with the number of symbols. Interleaving matters: a portfolio-level
 risk limit behaves differently if one symbol's whole history replays before the
 next one starts.
 """
@@ -26,8 +28,9 @@ import logging
 import math
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import replace
+from datetime import datetime
 from decimal import Decimal
-from itertools import pairwise
+from itertools import groupby, pairwise
 
 from wbtrader.broker.paper_broker import PaperBroker
 from wbtrader.core.config import AppConfig
@@ -96,6 +99,15 @@ class ReplayFeed:
         """
         yield from self._replay
 
+    def stream_batches(self) -> Iterator[list[Bar]]:
+        """Yield the replay one timestamp at a time, across all symbols.
+
+        Yields:
+            Bars sharing a timestamp; a symbol with no bar then is absent.
+        """
+        for _, group in groupby(self._replay, key=lambda bar: bar.timestamp):
+            yield list(group)
+
     def stop(self) -> None:
         """No-op: a replay has nothing to disconnect."""
 
@@ -136,7 +148,7 @@ def run_backtest(
     # The engine keeps its own books, built from the fills the broker reports —
     # the same arrangement as live trading. See `PaperBroker.portfolio`.
     portfolio = Portfolio(cash=config.paper.starting_cash)
-    curve: list[tuple[Bar, Decimal]] = []
+    curve: list[tuple[datetime, Decimal]] = []
 
     engine = TradingEngine(
         strategy=strategy,
@@ -144,7 +156,7 @@ def run_backtest(
         broker=broker,
         portfolio=portfolio,
         config=config,
-        on_bar_processed=lambda bar, pf: curve.append((bar, pf.equity)),
+        on_batch_processed=lambda bars, pf: curve.append((bars[0].timestamp, pf.equity)),
     )
     engine.set_context(StrategyContext(portfolio, params or {}, symbols=feed.symbols))
 
@@ -162,14 +174,14 @@ def run_backtest(
 
 def _summarise(
     portfolio: Portfolio,
-    equity_curve: Sequence[tuple[Bar, Decimal]],
+    equity_curve: Sequence[tuple[datetime, Decimal]],
     timespan: Timespan,
 ) -> BacktestStats:
     """Compute summary statistics from a completed replay.
 
     Args:
         portfolio: The portfolio after replay.
-        equity_curve: Equity sampled at each replayed bar.
+        equity_curve: Equity sampled once per replayed timestamp.
         timespan: Bar interval, used to annualise.
 
     Returns:
@@ -185,7 +197,7 @@ def _summarise(
         win_count=portfolio.win_count,
         loss_count=portfolio.loss_count,
         total_commission=portfolio.total_commission,
-        equity_curve=[(bar.timestamp, equity) for bar, equity in equity_curve],
+        equity_curve=list(equity_curve),
         trades=list(portfolio.closed_trades),
         open_positions=[replace(position) for position in portfolio.open_positions],
     )
