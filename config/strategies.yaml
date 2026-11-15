@@ -53,6 +53,24 @@ risk:
   flatten_on_kill: true          # close positions when the kill switch trips
   allowed_symbols: []            # empty means "any symbol in the run"
 
+  # Portfolio-level limits, applied to entries only. All off unless set.
+  # max_positions: 8             # held plus entries still working
+  # max_heat_pct: 5              # open risk to stops, percent of equity
+  # max_per_sector: 2            # needs a sector lookup; unknown sectors are blocked
+  # drawdown_brake:              # steps risk down as equity falls from its peak
+  #   reduce_at: 10              #   percent drawdown: smaller risk, fewer positions
+  #   halt_entries_at: 15        #   percent drawdown: no new entries
+  #   restore_below: 7           #   percent drawdown needed to return to normal
+  #   reduced_risk_pct: 0.40
+  #   reduced_max_positions: 5
+  #   cooldown_bars: 20          #   unlock a halted, flat account after this many bars
+
+# Used for signals that give `risk_per_share` and no quantity.
+sizing:
+  risk_per_trade_pct: 0.75       # percent of equity risked per trade
+  max_position_pct: 20           # largest single position, percent of equity
+  min_position_value: 500        # smaller positions are skipped
+
 # Strategy instances. The key is the instance name you pass to --strategy;
 # `strategy:` is the registered class name. Running the same strategy over two
 # baskets with different parameters is just two blocks here.

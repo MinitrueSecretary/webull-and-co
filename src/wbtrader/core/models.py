@@ -13,6 +13,7 @@ from datetime import UTC, datetime
 from decimal import Decimal
 
 from wbtrader.core.enums import (
+    BrakeState,
     Category,
     OrderStatus,
     OrderType,
@@ -118,6 +119,10 @@ class Signal:
             ignored otherwise: the level of the protective stop on a long position.
         time_in_force: How long an entry or exit order stays working. Protective
             stops are always good-till-cancelled regardless of this field.
+        risk_per_share: Initial risk per share (the distance to the intended stop).
+            On an entry with no ``target_quantity`` the engine sizes the position
+            from it; it is also what open-risk (heat) is counted from until a
+            protective stop is placed.
         reason: Human-readable explanation, logged with the resulting order so
             every trade is traceable back to the rule that caused it.
     """
@@ -129,6 +134,7 @@ class Signal:
     limit_price: Decimal | None = None
     stop_price: Decimal | None = None
     time_in_force: TimeInForce = TimeInForce.DAY
+    risk_per_share: Decimal | None = None
     reason: str = ''
 
 
@@ -196,6 +202,27 @@ class Fill:
     def gross_value(self) -> Decimal:
         """Trade value before commission."""
         return self.quantity * self.price
+
+
+@dataclass(frozen=True, slots=True)
+class RiskState:
+    """Portfolio-level risk position, for strategies deciding how many entries to send.
+
+    Attributes:
+        brake: Current drawdown-brake state.
+        open_positions: Symbols held or with an entry still working.
+        max_positions: Effective position cap, or ``None`` when unlimited.
+        free_slots: Entries that still fit under the cap, or ``None`` when unlimited.
+        heat_pct: Open risk to stops as a percentage of equity.
+        risk_per_trade_pct: Risk fraction the engine would size the next entry with.
+    """
+
+    brake: BrakeState
+    open_positions: int
+    max_positions: int | None
+    free_slots: int | None
+    heat_pct: float
+    risk_per_trade_pct: Decimal
 
 
 @dataclass(frozen=True, slots=True)
@@ -419,6 +446,7 @@ __all__ = [
     'Position',
     'PreviewResult',
     'Quote',
+    'RiskState',
     'Signal',
     'replace',
     'utc_now',

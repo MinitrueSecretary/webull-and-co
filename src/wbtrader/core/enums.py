@@ -85,6 +85,14 @@ class SignalAction(StrEnum):
     CANCEL_STOP = 'CANCEL_STOP'
 
 
+class BrakeState(StrEnum):
+    """Where the drawdown brake currently stands."""
+
+    NORMAL = 'NORMAL'
+    REDUCED = 'REDUCED'
+    NO_ENTRIES = 'NO_ENTRIES'
+
+
 class Category(StrEnum):
     """Instrument category, matching ``webull.data.common.category.Category`` names.
 

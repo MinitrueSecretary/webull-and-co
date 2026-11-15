@@ -23,22 +23,43 @@ import logging
 import signal as signal_module
 import threading
 from collections.abc import Callable, Iterator, Sequence
+from dataclasses import dataclass, replace
 from decimal import Decimal
 from types import FrameType
 
 from wbtrader.broker.base import Broker
 from wbtrader.broker.serialise import limit_price_for, new_client_order_id, resolve_order_type
 from wbtrader.core.config import AppConfig
-from wbtrader.core.enums import OrderType, Side, SignalAction
+from wbtrader.core.enums import BrakeState, OrderType, Side, SignalAction
 from wbtrader.core.errors import OrderRejectedError
-from wbtrader.core.models import ZERO, Bar, OrderRequest, Signal
+from wbtrader.core.models import ZERO, Bar, OrderRequest, RiskState, Signal
 from wbtrader.data.feed import BatchingFeed, MarketDataFeed, group_by_timestamp
 from wbtrader.strategy.base import Strategy, StrategyContext
+from wbtrader.trading.brake import DrawdownBrake
 from wbtrader.trading.portfolio import Portfolio
-from wbtrader.trading.risk import RiskManager
+from wbtrader.trading.risk import EntryContext, RiskManager
+from wbtrader.trading.sizing import size_position
 from wbtrader.trading.stops import StopManager
 
 logger = logging.getLogger(__name__)
+
+
+_PERCENT = Decimal('100')
+
+
+@dataclass(slots=True)
+class _Entry:
+    """An entry the engine submitted, tracked until the position closes.
+
+    Attributes:
+        quantity: Shares ordered.
+        risk_per_share: Initial risk per share, zero when the strategy gave none.
+        opened: Whether the position has been seen open.
+    """
+
+    quantity: Decimal
+    risk_per_share: Decimal
+    opened: bool = False
 
 
 class TradingEngine:
@@ -53,6 +74,7 @@ class TradingEngine:
         portfolio: Portfolio,
         config: AppConfig,
         on_batch_processed: Callable[[Sequence[Bar], Portfolio], None] | None = None,
+        sector_of: Callable[[str], str | None] | None = None,
     ) -> None:
         """Initialise the engine.
 
@@ -66,16 +88,22 @@ class TradingEngine:
                 is fully processed. The backtester uses it to sample the equity
                 curve once per timestamp, which is why it can share this loop
                 rather than reimplement it.
+            sector_of: Maps a symbol to its sector, for the per-sector position cap.
         """
         self._strategy = strategy
         self._feed = feed
         self._broker = broker
         self._portfolio = portfolio
         self._config = config
-        self._risk = RiskManager(config.risk, portfolio)
+        self._brake = (
+            DrawdownBrake(config.risk.drawdown_brake) if config.risk.drawdown_brake else None
+        )
+        self._risk = RiskManager(config.risk, portfolio, brake=self._brake, sector_of=sector_of)
+        self._entries: dict[str, _Entry] = {}
         self._stops = StopManager(broker, portfolio)
         self._ctx = StrategyContext(portfolio, {}, symbols=feed.symbols)
         self._ctx.attach_stop_lookup(self._stops.price)
+        self._ctx.attach_risk_state_lookup(self.risk_state)
         self._on_batch_processed = on_batch_processed
         self._stop_event = threading.Event()
         self._last_price: dict[str, Decimal] = {}
@@ -111,6 +139,7 @@ class TradingEngine:
         """
         self._ctx = ctx
         self._ctx.attach_stop_lookup(self._stops.price)
+        self._ctx.attach_risk_state_lookup(self.risk_state)
 
     # ----------------------------------------------------------------- #
     # Lifecycle
@@ -248,7 +277,7 @@ class TradingEngine:
         if not bars:
             return
         self._bars_processed += len(bars)
-        self._risk.roll_day_if_needed()
+        self._risk.roll_day_if_needed(bars[0].timestamp)
 
         # Every bar is marked, and the broker fills resting orders against it,
         # before the strategy runs, so it sees the positions its last orders
@@ -258,6 +287,9 @@ class TradingEngine:
             self._broker.on_bar(bar)
             self._drain_fills()
         self._stops.reconcile()
+        self._refresh_entries()
+        if self._brake is not None:
+            self._brake.update(self._portfolio.equity)
         self._ctx.set_now(bars[0].timestamp)
 
         # A losing mark can trip the kill switch even on a batch where the
@@ -277,6 +309,108 @@ class TradingEngine:
 
         if self._on_batch_processed is not None:
             self._on_batch_processed(bars, self._portfolio)
+
+    # ----------------------------------------------------------------- #
+    # Portfolio-level risk state
+    # ----------------------------------------------------------------- #
+
+    def risk_state(self) -> RiskState:
+        """Snapshot of position count, heat and brake state for strategies.
+
+        Returns:
+            The current risk state.
+        """
+        occupied = len(self._occupied())
+        cap = self._risk.effective_max_positions
+        equity = self._portfolio.equity
+        heat = float(self._open_risk() / equity * _PERCENT) if equity > ZERO else 0.0
+        return RiskState(
+            brake=self._brake.state if self._brake else BrakeState.NORMAL,
+            open_positions=occupied,
+            max_positions=cap,
+            free_slots=None if cap is None else max(0, cap - occupied),
+            heat_pct=heat,
+            risk_per_trade_pct=self._risk_per_trade_pct(),
+        )
+
+    def _risk_per_trade_pct(self) -> Decimal:
+        """Risk fraction for the next entry, reduced while the brake is on."""
+        reduced = self._brake.reduced_risk_pct if self._brake else None
+        return reduced if reduced is not None else self._config.sizing.risk_per_trade_pct
+
+    def _occupied(self) -> frozenset[str]:
+        """Symbols held long or with an entry still working."""
+        held = {p.symbol for p in self._portfolio.open_positions if p.quantity > ZERO}
+        return frozenset(held | self._entries.keys())
+
+    def _open_risk(self) -> Decimal:
+        """Open risk to stops across the portfolio, in currency.
+
+        A held position is measured from its last price down to its stop, so a
+        stop that has trailed up frees heat. Until a stop exists, its initial risk
+        per share stands in. Entries still working count at their initial risk.
+        """
+        total = ZERO
+        for symbol in self._occupied():
+            quantity = self._portfolio.quantity_of(symbol)
+            entry = self._entries.get(symbol)
+            if quantity > ZERO:
+                stop = self._stops.price(symbol)
+                last = self._last_price.get(symbol)
+                if stop is not None and last is not None:
+                    per_share = max(ZERO, last - stop)
+                else:
+                    per_share = entry.risk_per_share if entry else ZERO
+                total += quantity * per_share
+            elif entry is not None:
+                total += entry.quantity * entry.risk_per_share
+        return total
+
+    def _refresh_entries(self) -> None:
+        """Retire entry records whose position has closed or whose order is gone."""
+        working_buys: set[str] | None = None
+        for symbol, entry in list(self._entries.items()):
+            if self._portfolio.quantity_of(symbol) > ZERO:
+                entry.opened = True
+            elif entry.opened:
+                del self._entries[symbol]
+            else:
+                # Not filled yet: keep it only while the broker still has it working.
+                if working_buys is None:
+                    working_buys = {
+                        o.symbol for o in self._broker.open_orders() if o.side is Side.BUY
+                    }
+                if symbol not in working_buys:
+                    del self._entries[symbol]
+
+    def _size_entry(self, trade_signal: Signal, reference: Decimal) -> Signal | None:
+        """Fill in the quantity of a risk-sized entry.
+
+        Returns the signal unchanged unless it is an entry carrying
+        ``risk_per_share`` and no explicit quantity.
+
+        Returns:
+            The signal to act on, or ``None`` when the entry is too small to take.
+        """
+        if (
+            trade_signal.action is not SignalAction.ENTER_LONG
+            or trade_signal.target_quantity is not None
+            or trade_signal.risk_per_share is None
+        ):
+            return trade_signal
+
+        result = size_position(
+            self._config.sizing,
+            equity=self._portfolio.equity,
+            cash=self._portfolio.cash,
+            price=reference,
+            risk_per_share=trade_signal.risk_per_share,
+            risk_per_trade_pct=self._risk_per_trade_pct(),
+        )
+        if result.quantity <= ZERO:
+            logger.info('Skipping entry on %s: %s', trade_signal.symbol, result.reason)
+            return None
+        return replace(trade_signal, target_quantity=result.quantity)
 
     def _drain_fills(self) -> None:
         """Apply new executions to the portfolio and notify the strategy."""
@@ -311,11 +445,26 @@ class TradingEngine:
             self._stops.cancel_stop(trade_signal.symbol)
             return
 
+        sized = self._size_entry(trade_signal, reference)
+        if sized is None:
+            return
+        trade_signal = sized
+
         request = self._build_order(trade_signal, reference)
         if request is None:
             return
 
-        decision = self._risk.check(request, reference)
+        is_entry = request.side is Side.BUY and self._portfolio.quantity_of(request.symbol) <= ZERO
+        entry_context = (
+            EntryContext(
+                occupied=self._occupied(),
+                open_risk=self._open_risk(),
+                new_risk=request.quantity * (trade_signal.risk_per_share or ZERO),
+            )
+            if is_entry
+            else None
+        )
+        decision = self._risk.check(request, reference, entry_context)
         if not decision.approved:
             self._orders_rejected += 1
             logger.warning(
@@ -338,6 +487,10 @@ class TradingEngine:
         self._orders_submitted += 1
         self._risk.record_submission()
         self._stops.release_on_exit(request)
+        if is_entry:
+            self._entries[request.symbol] = _Entry(
+                request.quantity, trade_signal.risk_per_share or ZERO
+            )
 
     def _build_order(self, trade_signal: Signal, reference: Decimal) -> OrderRequest | None:
         """Translate a signal into a concrete order.

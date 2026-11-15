@@ -13,16 +13,35 @@ required to resume.
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, datetime
 from decimal import Decimal
 
 from wbtrader.core.config import RiskConfig
 from wbtrader.core.enums import Side
 from wbtrader.core.models import OrderRequest, utc_now
+from wbtrader.trading.brake import DrawdownBrake
 from wbtrader.trading.portfolio import Portfolio
 
 logger = logging.getLogger(__name__)
+
+_PERCENT = Decimal('100')
+
+
+@dataclass(frozen=True, slots=True)
+class EntryContext:
+    """What the portfolio-level checks need to know about a new position.
+
+    Attributes:
+        occupied: Symbols already held or with an entry still working.
+        open_risk: Current open risk to stops across the portfolio, in currency.
+        new_risk: Risk the proposed entry adds; zero when the strategy gave none.
+    """
+
+    occupied: frozenset[str]
+    open_risk: Decimal
+    new_risk: Decimal
 
 
 @dataclass(frozen=True, slots=True)
@@ -88,15 +107,26 @@ class RiskDecision:
 class RiskManager:
     """Applies configured limits to every order before submission."""
 
-    def __init__(self, config: RiskConfig, portfolio: Portfolio) -> None:
+    def __init__(
+        self,
+        config: RiskConfig,
+        portfolio: Portfolio,
+        *,
+        brake: DrawdownBrake | None = None,
+        sector_of: Callable[[str], str | None] | None = None,
+    ) -> None:
         """Initialise the manager.
 
         Args:
             config: Limits to enforce. ``None`` values disable a check.
             portfolio: Live portfolio the checks are evaluated against.
+            brake: Drawdown brake whose state gates new entries.
+            sector_of: Maps a symbol to its sector, or ``None`` when unknown.
         """
         self._config = config
         self._portfolio = portfolio
+        self._brake = brake
+        self._sector_of = sector_of
         self._halted = False
         self._halt_reason = ''
         self._orders_today = 0
@@ -135,14 +165,19 @@ class RiskManager:
         self._halt_reason = reason
         logger.error('KILL SWITCH TRIPPED: %s', reason)
 
-    def roll_day_if_needed(self) -> None:
+    def roll_day_if_needed(self, now: datetime | None = None) -> None:
         """Reset per-day counters when the session date changes.
 
         Called by the engine on every bar so a long-running process gets a fresh
         daily loss budget and order count each day. The halt flag is *not*
         cleared: a tripped kill switch stays tripped until the process restarts.
+
+        Args:
+            now: The clock to use. The engine passes the bar's timestamp, so a
+                backtest rolls on simulated days; the wall clock would make a
+                whole replay count as one day.
         """
-        today = utc_now().date()
+        today = (now or utc_now()).date()
         if today == self._session_date:
             return
         logger.info(
@@ -163,7 +198,12 @@ class RiskManager:
     # Checks
     # ----------------------------------------------------------------- #
 
-    def check(self, request: OrderRequest, reference_price: Decimal) -> RiskDecision:
+    def check(
+        self,
+        request: OrderRequest,
+        reference_price: Decimal,
+        entry: EntryContext | None = None,
+    ) -> RiskDecision:
         """Evaluate every configured limit against a proposed order.
 
         Checks run cheapest-first and short-circuit on the first breach, so a
@@ -172,6 +212,8 @@ class RiskManager:
         Args:
             request: The order under consideration.
             reference_price: Price used to value the order, normally the last close.
+            entry: Set when the order opens a new position; enables the
+                portfolio-level checks (brake, position cap, sector cap, heat).
 
         Returns:
             The decision, carrying a reason when rejected.
@@ -189,6 +231,11 @@ class RiskManager:
             if not decision.approved:
                 return decision
 
+        if entry is not None:
+            decision = self._check_entry(request, entry)
+            if not decision.approved:
+                return decision
+
         exposure = self._project_exposure(request, reference_price)
         for valued_check in (
             self._check_order_notional,
@@ -200,6 +247,58 @@ class RiskManager:
                 return decision
 
         return self._check_daily_loss()
+
+    def _check_entry(self, request: OrderRequest, entry: EntryContext) -> RiskDecision:
+        """Apply the portfolio-level limits to an order that opens a position."""
+        brake = self._brake
+        if brake is not None and brake.blocks_entries:
+            return RiskDecision.block(
+                'drawdown_brake',
+                f'New entries halted: drawdown {brake.drawdown_pct:.1f}% from peak equity',
+            )
+
+        if request.symbol in entry.occupied:
+            return RiskDecision.block(
+                'pending_entry', f'An entry for {request.symbol} is already working'
+            )
+
+        cap = self.effective_max_positions
+        if cap is not None and len(entry.occupied) >= cap:
+            return RiskDecision.block(
+                'max_positions', f'Already at the position limit ({len(entry.occupied)}/{cap})'
+            )
+
+        sector_limit = self._config.max_per_sector
+        if sector_limit is not None:
+            lookup = self._sector_of
+            sector = lookup(request.symbol) if lookup else None
+            if lookup is None or sector is None:
+                return RiskDecision.block('max_per_sector', f'{request.symbol} has no known sector')
+            held = sum(1 for symbol in entry.occupied if lookup(symbol) == sector)
+            if held >= sector_limit:
+                return RiskDecision.block(
+                    'max_per_sector', f'Sector {sector} already has {held}/{sector_limit} positions'
+                )
+
+        heat_limit = self._config.max_heat_pct
+        if heat_limit is not None:
+            budget = self._portfolio.equity * heat_limit / _PERCENT
+            if entry.open_risk + entry.new_risk > budget:
+                return RiskDecision.block(
+                    'max_heat',
+                    f'Open risk would reach {entry.open_risk + entry.new_risk:.2f}, '
+                    f'over the {heat_limit}% heat limit ({budget:.2f})',
+                )
+        return RiskDecision.allow()
+
+    @property
+    def effective_max_positions(self) -> int | None:
+        """Position cap in force: the configured one, tightened by the brake."""
+        configured = self._config.max_positions
+        override = self._brake.max_positions_override if self._brake else None
+        if configured is None:
+            return override
+        return configured if override is None else min(configured, override)
 
     def _project_exposure(
         self, request: OrderRequest, reference_price: Decimal

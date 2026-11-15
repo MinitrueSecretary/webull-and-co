@@ -26,7 +26,7 @@ from datetime import datetime
 from decimal import Decimal
 from typing import TYPE_CHECKING, cast
 
-from wbtrader.core.models import ZERO, Bar, Fill, Position, Signal
+from wbtrader.core.models import ZERO, Bar, Fill, Position, RiskState, Signal
 
 if TYPE_CHECKING:
     from wbtrader.trading.portfolio import Portfolio
@@ -60,6 +60,7 @@ class StrategyContext:
         self._symbols = tuple(symbols)
         self._now: datetime | None = None
         self._stop_lookup: Callable[[str], Decimal | None] | None = None
+        self._risk_state_lookup: Callable[[], RiskState] | None = None
 
     @property
     def params(self) -> Mapping[str, float]:
@@ -173,6 +174,22 @@ class StrategyContext:
             lookup: Function returning a symbol's stop price or ``None``.
         """
         self._stop_lookup = lookup
+
+    @property
+    def risk_state(self) -> RiskState | None:
+        """Portfolio-level risk position: free slots, heat and brake state.
+
+        ``None`` when the context is not attached to an engine (unit tests).
+        """
+        return self._risk_state_lookup() if self._risk_state_lookup else None
+
+    def attach_risk_state_lookup(self, lookup: Callable[[], RiskState]) -> None:
+        """Connect the engine's risk state. Called by the engine, not by strategies.
+
+        Args:
+            lookup: Function returning the current risk state.
+        """
+        self._risk_state_lookup = lookup
 
     def set_now(self, timestamp: datetime) -> None:
         """Advance the context clock to the bar being processed.

@@ -152,6 +152,51 @@ class DataConfig(BaseModel):
     extended_hours: bool = False
 
 
+class DrawdownBrakeConfig(BaseModel):
+    """Escalating response to drawdown from the equity high-water mark.
+
+    All thresholds are percentages. Crossing ``reduce_at`` halves risk and caps
+    positions; crossing ``halt_entries_at`` stops new entries. Drawdown must fall
+    below ``restore_below`` to return to normal, so the brake does not flap.
+    """
+
+    model_config = ConfigDict(frozen=True, extra='forbid')
+
+    reduce_at: Decimal = Field(default=Decimal('10'), gt=0)
+    halt_entries_at: Decimal = Field(default=Decimal('15'), gt=0)
+    restore_below: Decimal = Field(default=Decimal('7'), gt=0)
+    reduced_risk_pct: Decimal = Field(default=Decimal('0.40'), gt=0)
+    """Risk per trade, in percent of equity, while reduced."""
+    reduced_max_positions: int | None = Field(default=5, ge=1)
+    cooldown_bars: int | None = Field(default=20, ge=1)
+    """Bars after which a halt on entries steps down to REDUCED.
+
+    Without it a flat account would sit in NO_ENTRIES forever: drawdown can only
+    recover through trading, and trading is exactly what is blocked. ``None``
+    disables the cooldown.
+    """
+
+    @model_validator(mode='after')
+    def _ordered(self) -> DrawdownBrakeConfig:
+        """Require restore < reduce < halt so the states nest."""
+        if not self.restore_below < self.reduce_at < self.halt_entries_at:
+            raise ValueError('drawdown_brake needs restore_below < reduce_at < halt_entries_at')
+        return self
+
+
+class SizingConfig(BaseModel):
+    """Risk-based position sizing for signals that carry ``risk_per_share``."""
+
+    model_config = ConfigDict(frozen=True, extra='forbid')
+
+    risk_per_trade_pct: Decimal = Field(default=Decimal('0.75'), gt=0, le=100)
+    """Equity risked per trade, in percent."""
+    max_position_pct: Decimal = Field(default=Decimal('20'), gt=0, le=100)
+    """Largest single position, in percent of equity."""
+    min_position_value: Decimal = Field(default=Decimal('500'), ge=0)
+    """Positions worth less than this are skipped rather than opened."""
+
+
 class RiskConfig(BaseModel):
     """Pre-trade limits enforced on every order before it leaves the process.
 
@@ -171,6 +216,14 @@ class RiskConfig(BaseModel):
     """Empty means every symbol in the run is allowed."""
 
     flatten_on_kill: bool = True
+
+    max_positions: int | None = Field(default=None, ge=1)
+    """Concurrent positions, counting entries still working. ``None`` disables."""
+    max_heat_pct: Decimal | None = Field(default=None, gt=0)
+    """Open risk to stops, in percent of equity, across all positions."""
+    max_per_sector: int | None = Field(default=None, ge=1)
+    """Positions per sector. A symbol with no known sector is blocked."""
+    drawdown_brake: DrawdownBrakeConfig | None = None
 
     @field_validator('allowed_symbols')
     @classmethod
@@ -207,6 +260,7 @@ class AppConfig(BaseModel):
     paper: PaperConfig = Field(default_factory=PaperConfig)
     data: DataConfig = Field(default_factory=DataConfig)
     risk: RiskConfig = Field(default_factory=RiskConfig)
+    sizing: SizingConfig = Field(default_factory=SizingConfig)
     strategies: dict[str, StrategyConfig] = Field(default_factory=dict)
     log_level: str = Field(default='INFO', pattern='^(DEBUG|INFO|WARNING|ERROR)$')
 
