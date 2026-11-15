@@ -8,6 +8,9 @@ token.txt
 # Logs
 *.log
 logs/
+# Reports
+report/
+reports/
 
 # Python
 __pycache__/
