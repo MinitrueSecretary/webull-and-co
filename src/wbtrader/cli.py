@@ -3,7 +3,8 @@
 Commands, in the order you would normally reach for them:
 
 * ``strategies`` — list what is registered
-* ``backtest``   — replay history offline (needs credentials only to fetch bars)
+* ``fetch``      — download OHLCV bars (Webull or yfinance) into the ``data`` folder
+* ``backtest``   — replay history; uses stored bars first, fetching only on a miss
 * ``accounts`` / ``quote`` / ``positions`` — read-only sanity checks
 * ``run``        — trade, in paper mode unless ``--live`` is passed
 * ``flatten``    — close every open position
@@ -13,6 +14,7 @@ from __future__ import annotations
 
 import logging
 import sys
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated
 
@@ -28,8 +30,9 @@ from wbtrader.core.enums import Category, OrderType, Side, Timespan
 from wbtrader.core.errors import WbTraderError
 from wbtrader.core.logging_setup import configure_logging
 from wbtrader.core.models import OrderRequest
+from wbtrader.data.cache import DataSource, load_bars_multi
 from wbtrader.data.feed import build_feed
-from wbtrader.data.history import load_history_multi
+from wbtrader.data.store import DEFAULT_DATA_DIR
 from wbtrader.strategy.base import Strategy, StrategyContext
 from wbtrader.strategy.registry import available, get_strategy
 from wbtrader.trading.backtest import format_stats, run_backtest
@@ -55,6 +58,30 @@ LogLevelOption = Annotated[
     str | None,
     typer.Option('--log-level', help='Console log level: DEBUG, INFO, WARNING, ERROR.'),
 ]
+
+DataSourceOption = Annotated[
+    DataSource,
+    typer.Option('--source', help='Where to fetch bars from when not stored locally.'),
+]
+DataDirOption = Annotated[
+    Path,
+    typer.Option('--data-dir', help='Folder holding downloaded bars.'),
+]
+StartOption = Annotated[
+    datetime | None,
+    typer.Option(
+        '--start',
+        formats=['%Y-%m-%d'],
+        help='Earliest date to load (YYYY-MM-DD). Overrides --count.',
+    ),
+]
+
+
+def _as_utc(value: datetime | None) -> datetime | None:
+    """Treat a naive command-line date as UTC midnight."""
+    if value is None:
+        return None
+    return value if value.tzinfo else value.replace(tzinfo=UTC)
 
 
 def _bootstrap(config_path: Path | None, log_level: str | None) -> AppConfig:
@@ -270,8 +297,54 @@ def positions(config: ConfigOption = None, log_level: LogLevelOption = None) -> 
 
 
 # --------------------------------------------------------------------------- #
-# Backtest
+# Data and backtest
 # --------------------------------------------------------------------------- #
+
+
+@app.command()
+def fetch(
+    symbols: Annotated[str, typer.Argument(help='Comma-separated symbols, e.g. AAPL,MSFT')],
+    source: DataSourceOption = DataSource.YFINANCE,
+    timespan: Annotated[Timespan, typer.Option(help='Bar interval.')] = Timespan.D,
+    count: Annotated[int, typer.Option(help='Bars to download per symbol.')] = 500,
+    start: StartOption = None,
+    category: Annotated[Category, typer.Option(help='Instrument category.')] = Category.US_STOCK,
+    extended_hours: Annotated[
+        bool, typer.Option('--extended-hours', help='Include pre/post-market bars.')
+    ] = False,
+    data_dir: DataDirOption = DEFAULT_DATA_DIR,
+    config: ConfigOption = None,
+    log_level: LogLevelOption = None,
+) -> None:
+    """Download OHLCV bars from Webull or yfinance into the data folder.
+
+    Always hits the network and merges the result into any stored series.
+    """
+    _bootstrap(config, log_level)
+    for symbol in (s.strip().upper() for s in symbols.split(',') if s.strip()):
+        try:
+            bars = load_bars_multi(
+                [symbol],
+                source=source,
+                data_dir=data_dir,
+                timespan=timespan,
+                count=count,
+                start=_as_utc(start),
+                category=category,
+                extended_hours=extended_hours,
+                refresh=True,
+                client_factory=_client,
+            )[symbol]
+        except WbTraderError as exc:
+            typer.secho(f'{symbol}: failed: {exc}', fg=typer.colors.RED, err=True)
+            continue
+        if bars:
+            typer.echo(
+                f'{symbol}: {len(bars)} bars {bars[0].timestamp:%Y-%m-%d} -> '
+                f'{bars[-1].timestamp:%Y-%m-%d} saved under {data_dir / source.value}'
+            )
+        else:
+            typer.secho(f'{symbol}: no bars returned', fg=typer.colors.YELLOW)
 
 
 @app.command()
@@ -283,6 +356,7 @@ def backtest(
     ] = None,
     timespan: Annotated[Timespan, typer.Option(help='Bar interval.')] = Timespan.D,
     count: Annotated[int, typer.Option(help='Historical bars to load per symbol.')] = 500,
+    start: StartOption = None,
     category: Annotated[Category, typer.Option(help='Instrument category.')] = Category.US_STOCK,
     list_strategies: Annotated[
         bool,
@@ -296,6 +370,11 @@ def backtest(
             help='Write the trade-by-trade report here (.csv or .json).',
         ),
     ] = None,
+    source: DataSourceOption = DataSource.WEBULL,
+    data_dir: DataDirOption = DEFAULT_DATA_DIR,
+    refresh: Annotated[
+        bool, typer.Option('--refresh', help='Ignore stored bars and download fresh ones.')
+    ] = False,
     config: ConfigOption = None,
     log_level: LogLevelOption = None,
 ) -> None:
@@ -325,16 +404,24 @@ def backtest(
 
     app_config = _bootstrap(config, log_level)
     instance, entry = _resolve_strategy(app_config, strategy, symbols)
-    client = _client()
 
-    typer.echo(f'Loading {count} {timespan.value} bars for {", ".join(entry.symbols)}...')
-    bars = load_history_multi(
-        client,
-        entry.symbols,
-        category=category,
-        timespan=timespan,
-        count=count,
-    )
+    what = f'bars since {start:%Y-%m-%d}' if start else f'{count} bars'
+    typer.echo(f'Loading {timespan.value} {what} for {", ".join(entry.symbols)}...')
+    try:
+        bars = load_bars_multi(
+            entry.symbols,
+            source=source,
+            data_dir=data_dir,
+            timespan=timespan,
+            count=count,
+            start=_as_utc(start),
+            category=category,
+            refresh=refresh,
+            client_factory=_client,
+        )
+    except WbTraderError as exc:
+        typer.secho(f'Could not load bars: {exc}', fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=1) from exc
 
     loaded = {symbol: len(series) for symbol, series in bars.items()}
     typer.echo(f'Loaded: {loaded}')
