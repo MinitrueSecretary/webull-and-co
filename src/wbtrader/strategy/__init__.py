@@ -11,14 +11,35 @@ See :mod:`wbtrader.strategy.sma_crossover` for a worked example.
 """
 
 from wbtrader.strategy.base import Strategy, StrategyContext
-from wbtrader.strategy.indicators import EMA, RSI, SMA, CrossoverDetector
+from wbtrader.strategy.indicators import (
+    ATR,
+    EMA,
+    ROC,
+    RSI,
+    SMA,
+    CrossoverDetector,
+    Highest,
+    HistoricalVolatility,
+    Lag,
+    Lowest,
+    RollingMedian,
+    RollingStdev,
+)
 from wbtrader.strategy.registry import available, get_strategy, register
 
 __all__ = [
+    'ATR',
     'EMA',
+    'ROC',
     'RSI',
     'SMA',
     'CrossoverDetector',
+    'Highest',
+    'HistoricalVolatility',
+    'Lag',
+    'Lowest',
+    'RollingMedian',
+    'RollingStdev',
     'Strategy',
     'StrategyContext',
     'available',
