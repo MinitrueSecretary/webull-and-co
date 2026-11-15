@@ -24,6 +24,7 @@ from decimal import Decimal
 from typing import TYPE_CHECKING, TypeVar
 
 from webull.core.client import ApiClient
+from webull.core.exception.exceptions import ClientException, ServerException
 from webull.data.data_client import DataClient
 from webull.trade.trade_client import TradeClient
 
@@ -168,6 +169,16 @@ class WebullClient:
                 last_error = exc
                 if exc.status_code not in _RETRYABLE_STATUS:
                     raise
+            except ServerException as exc:
+                last_error = WebullAPIError(
+                    f'{context}: {exc.error_msg}',
+                    status_code=exc.http_status,
+                    code=str(exc.error_code),
+                )
+                if exc.http_status not in _RETRYABLE_STATUS:
+                    raise last_error from exc
+            except ClientException as exc:
+                raise WebullAPIError(f'{context}: {exc}') from exc
             except (OSError, TimeoutError) as exc:
                 last_error = WebullAPIError(f'{context}: transport error: {exc}')
 

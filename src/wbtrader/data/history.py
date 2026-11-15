@@ -32,21 +32,26 @@ def load_history(
     timespan: Timespan = Timespan.D,
     count: int = 500,
     extended_hours: bool = False,
+    since: datetime | None = None,
 ) -> list[Bar]:
-    """Load up to ``count`` historical bars for one symbol, oldest first.
+    """Load historical bars for one symbol, oldest first.
 
     Args:
         client: Authenticated API client.
         symbol: Instrument ticker.
         category: Instrument category.
         timespan: Bar interval.
-        count: Total bars wanted across all pages.
+        count: Total bars wanted across all pages. Ignored when ``since`` is given.
         extended_hours: Include pre- and post-market sessions.
+        since: Walk back until bars this old (timezone-aware) are reached, and drop
+            anything earlier. Bounded by the page limit.
 
     Returns:
         Bars sorted oldest-first and de-duplicated by timestamp. May be shorter
-        than ``count`` if the instrument has less history available.
+        than requested if the instrument has less history available.
     """
+    if since is not None:
+        count = _MAX_PAGES * MAX_BARS_PER_REQUEST
     collected: dict[datetime, Bar] = {}
     end_time: str | None = None
 
@@ -80,10 +85,15 @@ def load_history(
             collected[bar.timestamp] = bar
 
         oldest = min(bar.timestamp for bar in new_bars)
-        end_time = oldest.strftime('%Y-%m-%dT%H:%M:%SZ')
+        # The API wants epoch milliseconds, not an ISO string.
+        end_time = str(int(oldest.timestamp() * 1000))
+        if since is not None and oldest <= since:
+            break
 
     ordered = [collected[key] for key in sorted(collected)]
     logger.info('Loaded %d %s bars for %s', len(ordered), timespan.value, symbol)
+    if since is not None:
+        return [bar for bar in ordered if bar.timestamp >= since]
     return ordered[-count:]
 
 
