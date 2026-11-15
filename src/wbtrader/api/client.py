@@ -436,6 +436,7 @@ class WebullClient:
                 broker_order_id=order.broker_order_id,
                 created_at=order.created_at,
                 message=order.message,
+                stop_price=order.stop_price,
             )
         return order
 

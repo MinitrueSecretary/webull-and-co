@@ -59,6 +59,7 @@ class StrategyContext:
         self._params = dict(params)
         self._symbols = tuple(symbols)
         self._now: datetime | None = None
+        self._stop_lookup: Callable[[str], Decimal | None] | None = None
 
     @property
     def params(self) -> Mapping[str, float]:
@@ -152,6 +153,26 @@ class StrategyContext:
             The configured value coerced to ``int``.
         """
         return int(self._params.get(name, default))
+
+    def stop_price(self, symbol: str) -> Decimal | None:
+        """Return the protective stop currently resting on a symbol.
+
+        Args:
+            symbol: Instrument ticker.
+
+        Returns:
+            The stop price, or ``None`` when the symbol has no stop. Trailing logic
+            reads this to decide whether a higher stop is worth sending.
+        """
+        return self._stop_lookup(symbol) if self._stop_lookup else None
+
+    def attach_stop_lookup(self, lookup: Callable[[str], Decimal | None]) -> None:
+        """Connect the engine's stop book. Called by the engine, not by strategies.
+
+        Args:
+            lookup: Function returning a symbol's stop price or ``None``.
+        """
+        self._stop_lookup = lookup
 
     def set_now(self, timestamp: datetime) -> None:
         """Advance the context clock to the bar being processed.

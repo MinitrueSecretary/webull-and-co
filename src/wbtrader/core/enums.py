@@ -81,6 +81,8 @@ class SignalAction(StrEnum):
     ENTER_SHORT = 'ENTER_SHORT'
     EXIT = 'EXIT'
     SET_TARGET = 'SET_TARGET'
+    SET_STOP = 'SET_STOP'
+    CANCEL_STOP = 'CANCEL_STOP'
 
 
 class Category(StrEnum):

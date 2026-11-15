@@ -36,6 +36,7 @@ from wbtrader.data.feed import BatchingFeed, MarketDataFeed, group_by_timestamp
 from wbtrader.strategy.base import Strategy, StrategyContext
 from wbtrader.trading.portfolio import Portfolio
 from wbtrader.trading.risk import RiskManager
+from wbtrader.trading.stops import StopManager
 
 logger = logging.getLogger(__name__)
 
@@ -72,7 +73,9 @@ class TradingEngine:
         self._portfolio = portfolio
         self._config = config
         self._risk = RiskManager(config.risk, portfolio)
+        self._stops = StopManager(broker, portfolio)
         self._ctx = StrategyContext(portfolio, {}, symbols=feed.symbols)
+        self._ctx.attach_stop_lookup(self._stops.price)
         self._on_batch_processed = on_batch_processed
         self._stop_event = threading.Event()
         self._last_price: dict[str, Decimal] = {}
@@ -107,6 +110,7 @@ class TradingEngine:
             ctx: The context to hand to the strategy on every callback.
         """
         self._ctx = ctx
+        self._ctx.attach_stop_lookup(self._stops.price)
 
     # ----------------------------------------------------------------- #
     # Lifecycle
@@ -171,6 +175,8 @@ class TradingEngine:
             if balance.cash_balance > ZERO:
                 self._portfolio.cash = balance.cash_balance
                 self._portfolio.starting_cash = balance.total_value or balance.cash_balance
+
+        self._stops.adopt(self._broker.open_orders())
 
         needed = max(self._config.data.warmup_bars, self._strategy.required_history)
         history = self._feed.warmup(needed)
@@ -251,6 +257,7 @@ class TradingEngine:
             self._mark(bar.symbol, bar.close)
             self._broker.on_bar(bar)
             self._drain_fills()
+        self._stops.reconcile()
         self._ctx.set_now(bars[0].timestamp)
 
         # A losing mark can trip the kill switch even on a batch where the
@@ -261,7 +268,10 @@ class TradingEngine:
             else []
         )
         if signals:
-            self._risk.set_open_order_count(len(self._broker.open_orders()))
+            stop_ids = self._stops.order_ids
+            self._risk.set_open_order_count(
+                sum(1 for o in self._broker.open_orders() if o.client_order_id not in stop_ids)
+            )
             for trade_signal in signals:
                 self._handle_signal(trade_signal)
 
@@ -289,6 +299,18 @@ class TradingEngine:
         if reference is None:
             logger.warning('Ignoring signal on %s: no price seen yet', trade_signal.symbol)
             return
+        if trade_signal.action is SignalAction.SET_STOP:
+            self._stops.set_stop(
+                trade_signal.symbol,
+                trade_signal.stop_price,
+                last_price=reference,
+                reason=trade_signal.reason,
+            )
+            return
+        if trade_signal.action is SignalAction.CANCEL_STOP:
+            self._stops.cancel_stop(trade_signal.symbol)
+            return
+
         request = self._build_order(trade_signal, reference)
         if request is None:
             return
@@ -315,6 +337,7 @@ class TradingEngine:
 
         self._orders_submitted += 1
         self._risk.record_submission()
+        self._stops.release_on_exit(request)
 
     def _build_order(self, trade_signal: Signal, reference: Decimal) -> OrderRequest | None:
         """Translate a signal into a concrete order.
@@ -369,6 +392,7 @@ class TradingEngine:
             quantity=abs(delta),
             order_type=order_type,
             limit_price=limit_price,
+            time_in_force=trade_signal.time_in_force,
             reason=trade_signal.reason or f'{self._strategy.name}:{trade_signal.action.value}',
         )
 
@@ -418,6 +442,7 @@ class TradingEngine:
 
         for order in list(self._broker.open_orders()):
             self._broker.cancel(order.client_order_id)
+        self._stops.clear()
 
         if self._config.risk.flatten_on_kill:
             self.flatten()

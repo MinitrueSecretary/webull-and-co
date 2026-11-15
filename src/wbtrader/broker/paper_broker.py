@@ -14,8 +14,13 @@ Fill rules:
 * Buy limits fill when the next bar's low touches the limit; sell limits when its
   high does. The fill price is the better of the limit and the bar's open, which
   models an order that was already resting when the market gapped through it.
-* Stop orders arm when the next bar's range crosses the stop, then fill like a
-  market order at the stop price plus slippage.
+* Stop orders arm when a bar's range crosses the stop, then fill like a market
+  order. A bar that *opens* through the stop (a gap) fills at the open, not the
+  stop price, so gap risk shows up in the results. Otherwise they fill at the
+  stop price plus slippage. A sell stop never sells more than the position
+  holds, so a stop and an exit order that both trigger cannot create a short.
+* ``DAY`` orders get one bar to fill and then expire. ``GTC`` orders, such as
+  protective stops, rest until they fill or are cancelled.
 """
 
 from __future__ import annotations
@@ -26,7 +31,7 @@ from decimal import Decimal
 
 from wbtrader.broker.serialise import new_client_order_id
 from wbtrader.core.config import PaperConfig
-from wbtrader.core.enums import OrderStatus, OrderType, Side
+from wbtrader.core.enums import OrderStatus, OrderType, Side, TimeInForce
 from wbtrader.core.models import (
     ZERO,
     AccountBalance,
@@ -118,6 +123,7 @@ class PaperBroker:
             status=OrderStatus.SUBMITTED,
             order_type=request.order_type,
             limit_price=request.limit_price,
+            stop_price=request.stop_price,
             message=request.reason,
         )
         self._resting[client_order_id] = (request, order)
@@ -184,8 +190,23 @@ class PaperBroker:
         for client_order_id, (request, order) in list(self._resting.items()):
             if request.symbol != bar.symbol:
                 continue
+            quantity = self._fillable_quantity(request)
+            if quantity <= ZERO:
+                del self._resting[client_order_id]
+                self._history[client_order_id] = _with_status(order, OrderStatus.CANCELLED)
+                logger.warning(
+                    'PAPER dropped %s %s stop: nothing left to sell',
+                    request.symbol,
+                    client_order_id,
+                )
+                continue
+
             fill_price = self._fill_price(request, bar)
             if fill_price is None:
+                if request.time_in_force is TimeInForce.DAY:
+                    del self._resting[client_order_id]
+                    self._history[client_order_id] = _with_status(order, OrderStatus.EXPIRED)
+                    logger.info('PAPER expired unfilled DAY order %s', client_order_id)
                 continue
 
             del self._resting[client_order_id]
@@ -193,10 +214,10 @@ class PaperBroker:
                 client_order_id=client_order_id,
                 symbol=request.symbol,
                 side=request.side,
-                quantity=request.quantity,
+                quantity=quantity,
                 price=fill_price,
                 timestamp=bar.timestamp,
-                commission=self._commission(request.quantity, fill_price),
+                commission=self._commission(quantity, fill_price),
                 reason=request.reason,
             )
             self._portfolio.apply_fill(fill)
@@ -208,15 +229,16 @@ class PaperBroker:
                 quantity=order.quantity,
                 status=OrderStatus.FILLED,
                 order_type=order.order_type,
-                filled_quantity=request.quantity,
+                filled_quantity=quantity,
                 average_fill_price=fill_price,
                 limit_price=order.limit_price,
+                stop_price=order.stop_price,
                 message=order.message,
             )
             logger.info(
                 'PAPER fill %s %s %s @ %s (%s)',
                 request.side.value,
-                request.quantity,
+                quantity,
                 request.symbol,
                 fill_price,
                 request.reason or 'no reason given',
@@ -257,7 +279,21 @@ class PaperBroker:
         triggered = bar.high >= stop if is_buy else bar.low <= stop
         if not triggered:
             return None
-        return self._slipped(stop, is_buy=is_buy)
+        # A bar that opens beyond the stop gapped through it: the order trades at
+        # the open, which is worse than the stop for the holder.
+        gapped = bar.open >= stop if is_buy else bar.open <= stop
+        return self._slipped(bar.open if gapped else stop, is_buy=is_buy)
+
+    def _fillable_quantity(self, request: OrderRequest) -> Decimal:
+        """Return how much of an order may execute.
+
+        A sell stop protects a long position, so it is capped at what is held.
+        Other orders fill in full.
+        """
+        if request.order_type is OrderType.STOP_LOSS and request.side is Side.SELL:
+            held = self._portfolio.quantity_of(request.symbol)
+            return min(request.quantity, max(held, ZERO))
+        return request.quantity
 
     def _slipped(self, price: Decimal, *, is_buy: bool) -> Decimal:
         """Move a price adversely by the configured slippage."""
@@ -299,4 +335,5 @@ def _with_status(order: Order, status: OrderStatus) -> Order:
         broker_order_id=order.broker_order_id,
         created_at=order.created_at,
         message=order.message,
+        stop_price=order.stop_price,
     )

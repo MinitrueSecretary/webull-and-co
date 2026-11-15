@@ -689,6 +689,7 @@ def parse_order(payload: object) -> Order:
         broker_order_id=to_str(pick(data, 'order_id', 'orderId')) or None,
         created_at=to_datetime(pick(data, 'create_time', 'createTime', 'placedTime')),
         message=to_str(pick(data, 'failure_reason', 'failureReason', 'msg', 'message')),
+        stop_price=to_decimal(pick(data, 'stop_price', 'stopPrice', 'auxPrice')),
     )
 
 

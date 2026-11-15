@@ -114,6 +114,10 @@ class Signal:
             :attr:`~wbtrader.core.enums.SignalAction.SET_TARGET`, ignored otherwise.
         order_type: How to execute. Defaults to a market order.
         limit_price: Required when ``order_type`` is a limit variety.
+        stop_price: Required for :attr:`~wbtrader.core.enums.SignalAction.SET_STOP`,
+            ignored otherwise: the level of the protective stop on a long position.
+        time_in_force: How long an entry or exit order stays working. Protective
+            stops are always good-till-cancelled regardless of this field.
         reason: Human-readable explanation, logged with the resulting order so
             every trade is traceable back to the rule that caused it.
     """
@@ -123,6 +127,8 @@ class Signal:
     target_quantity: Decimal | None = None
     order_type: OrderType = OrderType.MARKET
     limit_price: Decimal | None = None
+    stop_price: Decimal | None = None
+    time_in_force: TimeInForce = TimeInForce.DAY
     reason: str = ''
 
 
@@ -208,6 +214,7 @@ class Order:
     broker_order_id: str | None = None
     created_at: datetime | None = None
     message: str = ''
+    stop_price: Decimal | None = None
 
     @property
     def is_open(self) -> bool:
