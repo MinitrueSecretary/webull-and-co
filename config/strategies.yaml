@@ -1,0 +1,81 @@
+# wbtrader configuration.
+#
+# Secrets live in .env, never here. This file is safe to commit.
+# Every value below is validated on load, so a typo fails at startup rather
+# than midway through a trading session.
+
+log_level: INFO
+
+execution:
+  # 'paper' simulates fills locally and never calls the order API.
+  # 'live' still requires the --live flag on the command line.
+  mode: paper
+
+  # Call preview_order before place_order to catch buying-power and margin
+  # rejections before anything is submitted. Costs one extra round trip.
+  preview: true
+
+  # 'MARKET' or 'LIMIT'. LIMIT prices marketably through the last close by
+  # limit_offset_bps, capping the worst fill without sacrificing execution.
+  default_order_type: MARKET
+  limit_offset_bps: 5
+
+  order_poll_seconds: 2.0
+  order_timeout_seconds: 60.0
+
+paper:
+  starting_cash: 10000
+  slippage_bps: 2          # adverse price move applied to every simulated fill
+  commission_pct: 0.10     # percent of trade value per fill (0.10 = 0.10%)
+  commission_per_share: 0  # flat amount per share, added to the percentage
+  commission_minimum: 0
+
+data:
+  # 'polling' hits the bars endpoint on an interval - no streaming entitlement
+  # needed, and the easiest to debug. 'streaming' uses MQTT for lower latency.
+  feed: polling
+
+  category: US_STOCK       # US_STOCK US_ETF US_CRYPTO US_FUTURES HK_STOCK ...
+  timespan: M5             # S5 S15 M1 M5 M15 M30 M60 M120 M240 D W M Y
+  poll_interval_seconds: 30
+  warmup_bars: 200         # history fetched at startup to prime indicators
+  extended_hours: false
+
+# Pre-trade limits. Every order is checked against these before it leaves the
+# process. Set any value to null to disable that check.
+risk:
+  max_order_notional: 5000       # value of a single order
+  max_position_notional: 10000   # exposure to any one symbol
+  max_gross_exposure: 50000      # total exposure across all symbols
+  max_open_orders: 5             # working orders at once
+  max_orders_per_day: 100
+  max_daily_loss: 1000           # kill switch: halts trading when breached
+  flatten_on_kill: true          # close positions when the kill switch trips
+  allowed_symbols: []            # empty means "any symbol in the run"
+
+# Strategy instances. The key is the instance name you pass to --strategy;
+# `strategy:` is the registered class name. Running the same strategy over two
+# baskets with different parameters is just two blocks here.
+strategies:
+  sma_crossover:
+    strategy: sma_crossover
+    enabled: true
+    symbols:
+      - AAPL
+      - MSFT
+    params:
+      fast_period: 10
+      slow_period: 30
+      position_size_pct: 0.10
+
+  # A second instance of the same strategy, tuned differently. Run it with
+  #   wbtrader run --strategy sma_fast
+  sma_fast:
+    strategy: sma_crossover
+    enabled: false
+    symbols:
+      - NVDA
+    params:
+      fast_period: 5
+      slow_period: 20
+      position_size_pct: 0.05

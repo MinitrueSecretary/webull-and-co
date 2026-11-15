@@ -1,0 +1,272 @@
+"""The strategy contract — the extension point of this program.
+
+A strategy answers one question: *given this closed bar, what do I want to
+happen?* It returns :class:`~wbtrader.core.models.Signal` objects, which express
+intent. It does not size positions, generate order ids, check risk limits, or
+build API payloads; the engine does all of that.
+
+That separation is what makes strategies cheap to add and safe to test:
+
+* the same class runs unchanged in a backtest and in live trading;
+* a strategy can be unit-tested with a list of synthetic bars, with no network,
+  no SDK, and no account;
+* changing sizing or execution policy never touches strategy code.
+
+To add a strategy, subclass :class:`Strategy`, implement :meth:`Strategy.on_bar`,
+decorate it with :func:`~wbtrader.strategy.registry.register`, and add a block to
+``config/strategies.yaml``. Nothing else in the codebase needs to change.
+"""
+
+from __future__ import annotations
+
+import inspect
+import logging
+from abc import ABC, abstractmethod
+from collections.abc import Callable, Mapping, Sequence
+from datetime import datetime
+from decimal import Decimal
+from typing import TYPE_CHECKING, cast
+
+from wbtrader.core.models import ZERO, Bar, Fill, Position, Signal
+
+if TYPE_CHECKING:
+    from wbtrader.trading.portfolio import Portfolio
+
+logger = logging.getLogger(__name__)
+
+
+class StrategyContext:
+    """Read-only view of the world, handed to a strategy on every callback.
+
+    Deliberately read-only: a strategy that could mutate the portfolio directly
+    would make its behaviour impossible to reproduce in a backtest.
+    """
+
+    def __init__(
+        self,
+        portfolio: Portfolio,
+        params: Mapping[str, float],
+        *,
+        symbols: Sequence[str] = (),
+    ) -> None:
+        """Initialise the context.
+
+        Args:
+            portfolio: Live portfolio state.
+            params: Strategy parameters from configuration.
+            symbols: Symbols this strategy instance trades.
+        """
+        self._portfolio = portfolio
+        self._params = dict(params)
+        self._symbols = tuple(symbols)
+        self._now: datetime | None = None
+
+    @property
+    def params(self) -> Mapping[str, float]:
+        """Strategy parameters loaded from configuration."""
+        return self._params
+
+    @property
+    def symbols(self) -> Sequence[str]:
+        """Symbols this strategy instance trades."""
+        return self._symbols
+
+    @property
+    def now(self) -> datetime | None:
+        """Timestamp of the bar currently being processed."""
+        return self._now
+
+    @property
+    def equity(self) -> Decimal:
+        """Total account value: cash plus marked-to-market holdings."""
+        return self._portfolio.equity
+
+    @property
+    def cash(self) -> Decimal:
+        """Uncommitted cash."""
+        return self._portfolio.cash
+
+    def position(self, symbol: str) -> Position:
+        """Return the current position in a symbol.
+
+        Args:
+            symbol: Instrument ticker.
+
+        Returns:
+            The position; flat if the symbol has never been traded.
+        """
+        return self._portfolio.position(symbol)
+
+    def quantity_of(self, symbol: str) -> Decimal:
+        """Return the signed quantity held in a symbol.
+
+        Args:
+            symbol: Instrument ticker.
+
+        Returns:
+            Positive when long, negative when short, zero when flat.
+        """
+        return self._portfolio.quantity_of(symbol)
+
+    def is_flat(self, symbol: str) -> bool:
+        """Whether no position is held in a symbol.
+
+        Args:
+            symbol: Instrument ticker.
+
+        Returns:
+            ``True`` if the position is zero.
+        """
+        return self._portfolio.quantity_of(symbol) == ZERO
+
+    def is_long(self, symbol: str) -> bool:
+        """Whether a long position is held in a symbol.
+
+        Args:
+            symbol: Instrument ticker.
+
+        Returns:
+            ``True`` if the position is positive.
+        """
+        return self._portfolio.quantity_of(symbol) > ZERO
+
+    def param(self, name: str, default: float) -> float:
+        """Look up a strategy parameter with a fallback.
+
+        Args:
+            name: Parameter name as it appears in the YAML ``params`` block.
+            default: Value to use when the parameter is not configured.
+
+        Returns:
+            The configured value, or ``default``.
+        """
+        return self._params.get(name, default)
+
+    def int_param(self, name: str, default: int) -> int:
+        """Look up an integer strategy parameter.
+
+        Args:
+            name: Parameter name.
+            default: Value to use when the parameter is not configured.
+
+        Returns:
+            The configured value coerced to ``int``.
+        """
+        return int(self._params.get(name, default))
+
+    def set_now(self, timestamp: datetime) -> None:
+        """Advance the context clock to the bar being processed.
+
+        Called by the engine before each :meth:`Strategy.on_bar`. Strategies read
+        :attr:`now`; they should not call this.
+
+        Args:
+            timestamp: Timestamp of the bar about to be processed.
+        """
+        self._now = timestamp
+
+
+class Strategy(ABC):
+    """Base class for trading strategies.
+
+    Subclasses must implement :meth:`on_bar`. The other hooks are optional.
+
+    Attributes:
+        name: Human-readable identifier, used in logs.
+    """
+
+    name: str = 'unnamed'
+
+    def __init__(self, name: str | None = None) -> None:
+        """Initialise the strategy.
+
+        Args:
+            name: Override for the class-level name, so several instances of one
+                strategy over different symbols stay distinguishable in logs.
+        """
+        if name:
+            self.name = name
+
+    @classmethod
+    def from_params(cls, params: Mapping[str, float], name: str | None = None) -> Strategy:
+        """Build an instance from a configuration ``params`` block.
+
+        The default passes through only those parameters that match a keyword
+        argument of ``__init__``, so an unrecognised key in YAML is ignored
+        rather than raising. Override this when parameters need coercion — the
+        YAML loader produces floats, so an integer period must be cast.
+
+        Args:
+            params: Parameter mapping from configuration.
+            name: Optional instance name.
+
+        Returns:
+            A configured strategy instance.
+        """
+        parameters = inspect.signature(cls.__init__).parameters
+        kwargs: dict[str, object] = {
+            key: value for key, value in params.items() if key in parameters
+        }
+        if 'name' in parameters:
+            kwargs['name'] = name
+
+        # Construction is inherently dynamic here: the subclass signature is not
+        # known statically, which is exactly what this hook exists to bridge.
+        factory = cast('Callable[..., Strategy]', cls)
+        return factory(**kwargs)
+
+    @property
+    def required_history(self) -> int:
+        """Minimum bars of warm-up this strategy needs before it can signal.
+
+        The engine uses this to size its warm-up request. The default of zero
+        suits strategies that keep no rolling state.
+        """
+        return 0
+
+    def on_start(self, ctx: StrategyContext, history: Mapping[str, Sequence[Bar]]) -> None:
+        """Prepare state before the first live bar.
+
+        Warm-up bars arrive here rather than through :meth:`on_bar` precisely so
+        that priming indicators cannot emit signals. A strategy that seeds a
+        200-period average must not also fire 200 historical trades.
+
+        Args:
+            ctx: Read-only view of portfolio and parameters.
+            history: Historical bars per symbol, oldest first.
+        """
+
+    @abstractmethod
+    def on_bar(self, bar: Bar, ctx: StrategyContext) -> list[Signal]:
+        """React to a closed bar.
+
+        Called once per closed bar per symbol, in time order. Implementations
+        should be pure with respect to everything except their own indicator
+        state — no I/O, no order submission, no sleeping.
+
+        Args:
+            bar: The bar that just closed.
+            ctx: Read-only view of portfolio and parameters.
+
+        Returns:
+            Zero or more signals. An empty list means "do nothing".
+        """
+
+    def on_fill(self, fill: Fill, ctx: StrategyContext) -> None:
+        """React to one of this strategy's orders executing.
+
+        Args:
+            fill: The execution.
+            ctx: Read-only view of portfolio and parameters.
+        """
+
+    def on_stop(self, ctx: StrategyContext) -> None:
+        """Release resources at the end of a session.
+
+        Args:
+            ctx: Read-only view of portfolio and parameters.
+        """
+
+    def __repr__(self) -> str:
+        """Return a debug representation naming the strategy."""
+        return f'{type(self).__name__}(name={self.name!r})'
