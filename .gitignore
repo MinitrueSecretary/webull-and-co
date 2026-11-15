@@ -30,6 +30,6 @@ htmlcov/
 coverage.xml
 
 # Local run artefacts
-data/
+/data/
 results/
 .DS_Store
