@@ -180,7 +180,7 @@ class RiskManager:
         today = (now or utc_now()).date()
         if today == self._session_date:
             return
-        logger.info(
+        logger.debug(
             'New session day %s; resetting daily counters (previous P&L %s over %d orders)',
             today,
             self.daily_pnl,

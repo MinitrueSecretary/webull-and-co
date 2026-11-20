@@ -37,6 +37,7 @@ COLUMNS: tuple[str, ...] = (
     'entry_commission',
     'exit_commission',
     'total_commission',
+    'dividends',
     'net_pnl',
     'return_pct',
     'max_favourable_pct',
@@ -66,6 +67,7 @@ class TradeRow:
     gross_pnl: Decimal
     entry_commission: Decimal
     exit_commission: Decimal
+    dividends: Decimal
     max_favourable_pct: float
     max_adverse_pct: float
     cumulative_net_pnl: Decimal
@@ -79,8 +81,8 @@ class TradeRow:
 
     @property
     def net_pnl(self) -> Decimal:
-        """Profit after commission."""
-        return self.gross_pnl - self.total_commission
+        """Profit plus dividends received, after commission."""
+        return self.gross_pnl + self.dividends - self.total_commission
 
     @property
     def entry_value(self) -> Decimal:
@@ -120,6 +122,7 @@ class TradeRow:
             'entry_commission': _num(self.entry_commission),
             'exit_commission': _num(self.exit_commission),
             'total_commission': _num(self.total_commission),
+            'dividends': _num(self.dividends),
             'net_pnl': _num(self.net_pnl),
             'return_pct': round(self.return_pct, 4),
             'max_favourable_pct': round(self.max_favourable_pct, 4),
@@ -155,6 +158,7 @@ def _closed_row(trade_id: int, trade: ClosedTrade, cumulative: Decimal) -> Trade
         gross_pnl=trade.profit,
         entry_commission=trade.entry_commission,
         exit_commission=trade.exit_commission,
+        dividends=trade.dividends,
         max_favourable_pct=trade.max_favourable_pct,
         max_adverse_pct=trade.max_adverse_pct,
         cumulative_net_pnl=cumulative,
@@ -187,9 +191,10 @@ def _open_row(trade_id: int, position: Position, cumulative: Decimal) -> TradeRo
         gross_pnl=gross,
         entry_commission=position.open_commission,
         exit_commission=ZERO,
+        dividends=position.dividends,
         max_favourable_pct=float(max(favourable, ZERO) / entry * 100) if entry > ZERO else 0.0,
         max_adverse_pct=float(max(adverse, ZERO) / entry * 100) if entry > ZERO else 0.0,
-        cumulative_net_pnl=cumulative + gross - position.open_commission,
+        cumulative_net_pnl=cumulative + gross + position.dividends - position.open_commission,
         entry_reason=position.entry_reason,
         exit_reason='',
     )

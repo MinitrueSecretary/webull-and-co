@@ -1,30 +1,46 @@
-"""Cache-first historical data loading.
+"""Store-first historical data loading.
 
-Backtests call :func:`load_bars`, which serves from the local store when it
-already holds enough bars and only goes to the network otherwise. Fetched data
-is merged into the store so later runs are offline.
+Backtests call :func:`load_bars_multi`, which serves from the local SQLite store
+when it already covers the request and only goes to the network otherwise.
+Downloaded data is written to the store, so later runs are offline.
+
+"Covers the request" means:
+
+* by date (``start``): the store has been asked for data from at least that far
+  back. A ticker that listed later than ``start`` is therefore not re-downloaded
+  on every run;
+* by count: the store holds at least ``count`` bars.
+
+Freshness is deliberately not checked here: a backtest should not change under you
+because the market moved. Use ``wbtrader data update`` to refresh.
 """
 
 from __future__ import annotations
 
 import logging
 from collections.abc import Callable, Sequence
-from datetime import datetime, timedelta
+from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
 
 from wbtrader.api.client import WebullClient
 from wbtrader.core.enums import Category, Timespan
+from wbtrader.core.errors import WbTraderError
 from wbtrader.core.models import Bar
+from wbtrader.data.adjust import PriceView, apply_view
+from wbtrader.data.db import MarketDB
 from wbtrader.data.history import load_history
-from wbtrader.data.store import bars_path, merge_bars, read_bars, write_bars
-from wbtrader.data.yfinance_source import fetch_yfinance_bars
+from wbtrader.data.records import SeriesMeta
+from wbtrader.data.update import update_symbols
+from wbtrader.data.yfinance_source import estimate_start
 
 logger = logging.getLogger(__name__)
 
+WEBULL = 'webull'
+
 
 class DataSource(StrEnum):
-    """Where historical bars come from when they are not cached."""
+    """Where historical bars come from when they are not stored."""
 
     WEBULL = 'webull'
     YFINANCE = 'yfinance'
@@ -32,84 +48,92 @@ class DataSource(StrEnum):
 
 ClientFactory = Callable[[], WebullClient]
 
-_MIN_START_SLACK = timedelta(days=7)
 
+def read_series(
+    db: MarketDB,
+    source: str,
+    symbol: str,
+    timespan: Timespan,
+    view: PriceView = PriceView.SPLIT_ADJUSTED,
+) -> list[Bar]:
+    """Read a stored series on the chosen price basis.
 
-def _covers(cached: Sequence[Bar], start: datetime, timespan: Timespan) -> bool:
-    """Whether stored bars reach back to ``start``.
+    Args:
+        db: The market-data store.
+        source: Data source name.
+        symbol: Instrument ticker.
+        timespan: Bar interval.
+        view: Price basis. Sources with no corporate-event data, such as Webull,
+            come back unchanged whatever the view.
 
-    Allows slack because ``start`` may fall on a weekend or holiday, or between
-    weekly/monthly bars, so the first real bar can sit a little after it.
+    Returns:
+        Bars oldest first.
     """
-    slack = max(_MIN_START_SLACK, timedelta(seconds=timespan.seconds * 3))
-    return bool(cached) and cached[0].timestamp <= start + slack
+    bars = db.read_bars(source, symbol, timespan)
+    if view is PriceView.AS_TRADED or not bars:
+        return bars
+    return apply_view(bars, db.read_splits(source, symbol), db.read_dividends(source, symbol), view)
 
 
 def load_bars(
+    db: MarketDB,
     symbol: str,
     *,
     source: DataSource,
-    data_dir: Path,
     timespan: Timespan,
     count: int = 500,
     start: datetime | None = None,
     category: Category = Category.US_STOCK,
     extended_hours: bool = False,
     refresh: bool = False,
+    view: PriceView = PriceView.SPLIT_ADJUSTED,
     client_factory: ClientFactory | None = None,
 ) -> list[Bar]:
-    """Return the latest ``count`` bars, preferring the local store.
+    """Return bars for one symbol, preferring the local store.
 
     Args:
+        db: The market-data store.
         symbol: Instrument ticker.
-        source: Where to fetch from on a cache miss.
-        data_dir: Store root directory.
+        source: Where to fetch from on a miss.
         timespan: Bar interval.
         count: Bars wanted. Ignored when ``start`` is given.
         start: Earliest bar time wanted (timezone-aware); returns everything since.
         category: Instrument category (Webull only).
         extended_hours: Include pre- and post-market sessions.
-        refresh: Skip the cache check and fetch fresh data (still merged in).
+        refresh: Ignore what is stored and download again.
+        view: Price basis to return.
         client_factory: Builds a Webull client; only called if a Webull fetch is
-            needed, so cached runs need no credentials.
+            needed, so stored runs need no credentials.
 
     Returns:
-        Up to ``count`` bars, oldest first.
+        The bars, oldest first.
 
     Raises:
         ValueError: If a Webull fetch is needed but no client factory was given.
     """
-    path = bars_path(data_dir, source.value, symbol, timespan, extended_hours=extended_hours)
-    cached = read_bars(path, symbol, timespan)
+    symbol = symbol.upper()
+    meta = db.get_meta(source.value, symbol, timespan)
+    covered = _covers(meta, count=count, start=start)
 
-    if start is not None:
-        have_enough = _covers(cached, start, timespan)
-        reason_miss = f'cache starts {cached[0].timestamp:%Y-%m-%d}' if cached else 'cache empty'
+    if covered and not refresh:
+        logger.info('Using stored %s bars for %s', timespan.value, symbol)
     else:
-        have_enough = len(cached) >= count
-        reason_miss = f'cache has {len(cached)} of {count} bars'
+        reason = 'refresh requested' if refresh else 'store does not cover the request'
+        logger.info('Fetching %s %s from %s (%s)', timespan.value, symbol, source.value, reason)
+        _fetch_into_store(
+            db,
+            symbol,
+            source=source,
+            timespan=timespan,
+            count=count,
+            start=start,
+            category=category,
+            extended_hours=extended_hours,
+            refresh=refresh,
+            client_factory=client_factory,
+        )
 
-    if have_enough and not refresh:
-        logger.info('Using %d cached %s bars for %s', len(cached), timespan.value, symbol)
-        return _slice(cached, count, start)
-
-    reason = 'refresh requested' if refresh else reason_miss
-    logger.info('Fetching %s %s from %s (%s)', timespan.value, symbol, source.value, reason)
-
-    fresh = _fetch(
-        symbol,
-        source=source,
-        timespan=timespan,
-        count=count,
-        start=start,
-        category=category,
-        extended_hours=extended_hours,
-        client_factory=client_factory,
-    )
-    merged = merge_bars(cached, fresh)
-    if merged:
-        write_bars(path, merged)
-    return _slice(merged, count, start)
+    return _slice(read_series(db, source.value, symbol, timespan, view), count, start)
 
 
 def load_bars_multi(
@@ -123,21 +147,26 @@ def load_bars_multi(
     category: Category = Category.US_STOCK,
     extended_hours: bool = False,
     refresh: bool = False,
+    view: PriceView = PriceView.SPLIT_ADJUSTED,
     client_factory: ClientFactory | None = None,
+    failures: dict[str, str] | None = None,
 ) -> dict[str, list[Bar]]:
-    """Run :func:`load_bars` for several symbols.
+    """Run :func:`load_bars` for several symbols against one store.
 
     Args:
         symbols: Instrument tickers.
-        source: Where to fetch from on a cache miss.
-        data_dir: Store root directory.
+        source: Where to fetch from on a miss.
+        data_dir: Folder holding the store.
         timespan: Bar interval.
         count: Bars wanted per symbol. Ignored when ``start`` is given.
         start: Earliest bar time wanted (timezone-aware).
         category: Instrument category (Webull only).
         extended_hours: Include pre- and post-market sessions.
-        refresh: Skip the cache check and fetch fresh data.
+        refresh: Ignore what is stored and download again.
+        view: Price basis to return.
         client_factory: Builds a Webull client lazily, once.
+        failures: When given, a symbol that cannot be loaded is recorded here
+            (symbol to reason) and skipped instead of aborting the whole load.
 
     Returns:
         Mapping of symbol to bars, oldest first.
@@ -151,24 +180,42 @@ def load_bars_multi(
             holder.append(client_factory())
         return holder[0]
 
-    return {
-        symbol: load_bars(
-            symbol,
-            source=source,
-            data_dir=data_dir,
-            timespan=timespan,
-            count=count,
-            start=start,
-            category=category,
-            extended_hours=extended_hours,
-            refresh=refresh,
-            client_factory=lazy_client,
-        )
-        for symbol in symbols
-    }
+    loaded: dict[str, list[Bar]] = {}
+    with MarketDB.in_dir(data_dir) as db:
+        for symbol in symbols:
+            try:
+                loaded[symbol] = load_bars(
+                    db,
+                    symbol,
+                    source=source,
+                    timespan=timespan,
+                    count=count,
+                    start=start,
+                    category=category,
+                    extended_hours=extended_hours,
+                    refresh=refresh,
+                    view=view,
+                    client_factory=lazy_client,
+                )
+            except WbTraderError as exc:
+                if failures is None:
+                    raise
+                failures[symbol] = str(exc)
+    return loaded
 
 
-def _fetch(
+def _covers(meta: SeriesMeta | None, *, count: int, start: datetime | None) -> bool:
+    """Whether stored bookkeeping already satisfies a request."""
+    if meta is None:
+        return False
+    if start is None:
+        return meta.bar_count >= count
+    earliest = meta.requested_from if meta.requested_from is not None else meta.first_ts
+    return earliest <= start
+
+
+def _fetch_into_store(
+    db: MarketDB,
     symbol: str,
     *,
     source: DataSource,
@@ -177,16 +224,29 @@ def _fetch(
     start: datetime | None,
     category: Category,
     extended_hours: bool,
-    client_factory: ClientFactory | None,
-) -> list[Bar]:
-    """Fetch bars from the chosen external source."""
+    refresh: bool,
+    client_factory: Callable[[], WebullClient] | None,
+) -> None:
+    """Download one symbol from an external source and write it to the store."""
+    now = datetime.now(UTC)
     if source is DataSource.YFINANCE:
-        return fetch_yfinance_bars(
-            symbol, timespan=timespan, count=count, start=start, extended_hours=extended_hours
+        fetch_start = start if start is not None else estimate_start(timespan, count, now)
+        report = update_symbols(
+            db,
+            [symbol],
+            start=fetch_start,
+            timespan=timespan,
+            full=refresh,
+            extended_hours=extended_hours,
+            now=now,
         )
+        if symbol in report.failed:
+            raise WbTraderError(f'{symbol}: {report.failed[symbol]}')
+        return
+
     if client_factory is None:
         raise ValueError('A Webull client is required to fetch from the webull source')
-    return load_history(
+    bars = load_history(
         client_factory(),
         symbol,
         category=category,
@@ -194,6 +254,29 @@ def _fetch(
         count=count,
         extended_hours=extended_hours,
         since=start,
+    )
+    if not bars:
+        return
+    db.upsert_bars(WEBULL, symbol, timespan, bars)
+    stored = db.bar_range(WEBULL, symbol, timespan)
+    assert stored is not None
+    previous = db.get_meta(WEBULL, symbol, timespan)
+    requested = start
+    if previous is not None and previous.requested_from is not None:
+        requested = (
+            previous.requested_from if start is None else min(previous.requested_from, start)
+        )
+    db.set_meta(
+        SeriesMeta(
+            source=WEBULL,
+            symbol=symbol,
+            timespan=timespan,
+            first_ts=stored[0],
+            last_ts=stored[1],
+            bar_count=stored[2],
+            requested_from=requested,
+            fetched_at=now,
+        )
     )
 
 

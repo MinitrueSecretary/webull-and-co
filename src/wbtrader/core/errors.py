@@ -99,3 +99,10 @@ class FeedError(WbTraderError):
 
 class StrategyNotFoundError(WbTraderError):
     """A strategy name was requested that is not in the registry."""
+
+
+class DataQualityError(WbTraderError):
+    """Stored or downloaded market data failed a sanity check.
+
+    Raised to halt a run rather than let it trade on data that is stale or wrong.
+    """

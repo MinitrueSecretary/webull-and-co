@@ -1,100 +1,141 @@
-from datetime import UTC, datetime
+"""CSV export store, store-first loading, and Webull history paging."""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import patch
 
-from conftest import make_bar
+import pytest
+
+from conftest import FetchCalls, fake_fetcher, make_bar
 from wbtrader.core.enums import Timespan
 from wbtrader.core.models import Bar
-from wbtrader.data.cache import DataSource, load_bars
+from wbtrader.data.cache import DataSource, load_bars, load_bars_multi
+from wbtrader.data.db import MarketDB
 from wbtrader.data.store import bars_path, read_bars, write_bars
 
-
-def _series(n: int) -> list[Bar]:
-    return [make_bar(100 + i, symbol='AAA', index=i) for i in range(n)]
+START = datetime(2024, 1, 1, tzinfo=UTC)
 
 
-def test_store_round_trip(tmp_path: Path) -> None:
+def _series(n: int, symbol: str = 'AAA') -> list[Bar]:
+    return [make_bar(100 + i, symbol=symbol, index=i) for i in range(n)]
+
+
+def test_csv_export_round_trip(tmp_path: Path) -> None:
     path = bars_path(tmp_path, 'yfinance', 'AAA', Timespan.D)
     bars = _series(5)
     write_bars(path, bars)
     assert read_bars(path, 'AAA', Timespan.D) == bars
 
 
-def test_cache_hit_skips_network(tmp_path: Path) -> None:
-    write_bars(bars_path(tmp_path, 'yfinance', 'AAA', Timespan.D), _series(10))
-    with patch('wbtrader.data.cache.fetch_yfinance_bars') as fetch:
-        got = load_bars(
-            'AAA', source=DataSource.YFINANCE, data_dir=tmp_path, timespan=Timespan.D, count=5
-        )
-    fetch.assert_not_called()
-    assert len(got) == 5
+class TestStoreFirstLoading:
+    def test_second_load_by_count_uses_the_store(self, tmp_path: Path) -> None:
+        calls: FetchCalls = []
+        fetcher = fake_fetcher({'AAA': _series(10)}, calls)
+        with (
+            MarketDB.in_dir(tmp_path) as db,
+            patch('wbtrader.data.update.fetch_yahoo_batch', fetcher),
+        ):
+            first = load_bars(db, 'AAA', source=DataSource.YFINANCE, timespan=Timespan.D, count=5)
+            second = load_bars(db, 'AAA', source=DataSource.YFINANCE, timespan=Timespan.D, count=5)
+        assert len(calls) == 1
+        assert first == second and len(first) == 5
+
+    def test_start_is_covered_once_requested_even_if_listing_is_later(self, tmp_path: Path) -> None:
+        # The ticker only has data from 2024-01-01; asking for 2005 must not
+        # trigger a re-download every run.
+        calls: FetchCalls = []
+        fetcher = fake_fetcher({'AAA': _series(10)}, calls)
+        early = datetime(2005, 1, 1, tzinfo=UTC)
+        with (
+            MarketDB.in_dir(tmp_path) as db,
+            patch('wbtrader.data.update.fetch_yahoo_batch', fetcher),
+        ):
+            for _ in range(3):
+                got = load_bars(
+                    db, 'AAA', source=DataSource.YFINANCE, timespan=Timespan.D, start=early
+                )
+        assert len(calls) == 1
+        assert len(got) == 10
+
+    def test_earlier_start_than_before_fetches_again(self, tmp_path: Path) -> None:
+        calls: FetchCalls = []
+        fetcher = fake_fetcher({'AAA': _series(10)}, calls)
+        with (
+            MarketDB.in_dir(tmp_path) as db,
+            patch('wbtrader.data.update.fetch_yahoo_batch', fetcher),
+        ):
+            load_bars(db, 'AAA', source=DataSource.YFINANCE, timespan=Timespan.D, start=START)
+            load_bars(
+                db,
+                'AAA',
+                source=DataSource.YFINANCE,
+                timespan=Timespan.D,
+                start=START - timedelta(days=400),
+            )
+        assert len(calls) == 2
+
+    def test_refresh_forces_a_download(self, tmp_path: Path) -> None:
+        calls: FetchCalls = []
+        fetcher = fake_fetcher({'AAA': _series(10)}, calls)
+        with (
+            MarketDB.in_dir(tmp_path) as db,
+            patch('wbtrader.data.update.fetch_yahoo_batch', fetcher),
+        ):
+            load_bars(db, 'AAA', source=DataSource.YFINANCE, timespan=Timespan.D, count=5)
+            load_bars(
+                db, 'AAA', source=DataSource.YFINANCE, timespan=Timespan.D, count=5, refresh=True
+            )
+        assert len(calls) == 2
+
+    def test_unavailable_symbol_raises_a_clear_error(self, tmp_path: Path) -> None:
+        from wbtrader.core.errors import WbTraderError
+
+        fetcher = fake_fetcher({}, [])
+        with (
+            MarketDB.in_dir(tmp_path) as db,
+            patch('wbtrader.data.update.fetch_yahoo_batch', fetcher),
+            pytest.raises(WbTraderError, match='no data returned'),
+        ):
+            load_bars(db, 'ZZZ', source=DataSource.YFINANCE, timespan=Timespan.D, count=5)
+
+    def test_load_bars_multi_opens_one_store_and_returns_each_symbol(self, tmp_path: Path) -> None:
+        calls: FetchCalls = []
+        fetcher = fake_fetcher({'AAA': _series(10, 'AAA'), 'BBB': _series(10, 'BBB')}, calls)
+        with patch('wbtrader.data.update.fetch_yahoo_batch', fetcher):
+            got = load_bars_multi(
+                ['AAA', 'BBB'],
+                source=DataSource.YFINANCE,
+                data_dir=tmp_path,
+                timespan=Timespan.D,
+                count=5,
+            )
+        assert set(got) == {'AAA', 'BBB'} and all(len(v) == 5 for v in got.values())
 
 
-def test_cache_miss_fetches_and_stores(tmp_path: Path) -> None:
-    with patch('wbtrader.data.cache.fetch_yfinance_bars', return_value=_series(8)) as fetch:
-        got = load_bars(
-            'AAA', source=DataSource.YFINANCE, data_dir=tmp_path, timespan=Timespan.D, count=8
-        )
-    fetch.assert_called_once()
-    assert len(got) == 8
-    assert (
-        len(read_bars(bars_path(tmp_path, 'yfinance', 'AAA', Timespan.D), 'AAA', Timespan.D)) == 8
-    )
+class TestWebullSource:
+    def test_webull_bars_are_stored_and_reused(self, tmp_path: Path) -> None:
+        bars = _series(8)
+        with (
+            MarketDB.in_dir(tmp_path) as db,
+            patch('wbtrader.data.cache.load_history', return_value=bars) as hist,
+        ):
+            first = load_bars(
+                db,
+                'AAA',
+                source=DataSource.WEBULL,
+                timespan=Timespan.D,
+                count=8,
+                client_factory=lambda: None,  # type: ignore[arg-type,return-value]
+            )
+            second = load_bars(db, 'AAA', source=DataSource.WEBULL, timespan=Timespan.D, count=8)
+        hist.assert_called_once()
+        assert first == second == bars
 
-
-def test_refresh_forces_fetch(tmp_path: Path) -> None:
-    write_bars(bars_path(tmp_path, 'yfinance', 'AAA', Timespan.D), _series(10))
-    with patch('wbtrader.data.cache.fetch_yfinance_bars', return_value=_series(10)) as fetch:
-        load_bars(
-            'AAA',
-            source=DataSource.YFINANCE,
-            data_dir=tmp_path,
-            timespan=Timespan.D,
-            count=5,
-            refresh=True,
-        )
-    fetch.assert_called_once()
-
-
-def test_partial_cache_is_merged(tmp_path: Path) -> None:
-    write_bars(bars_path(tmp_path, 'yfinance', 'AAA', Timespan.D), _series(3))
-    with patch('wbtrader.data.cache.fetch_yfinance_bars', return_value=_series(6)):
-        got = load_bars(
-            'AAA', source=DataSource.YFINANCE, data_dir=tmp_path, timespan=Timespan.D, count=6
-        )
-    assert len(got) == 6
-    assert got[0].timestamp < datetime(2100, 1, 1, tzinfo=UTC)
-
-
-def test_start_served_from_cache_when_covered(tmp_path: Path) -> None:
-    bars = _series(10)
-    write_bars(bars_path(tmp_path, 'yfinance', 'AAA', Timespan.D), bars)
-    start = bars[3].timestamp
-    with patch('wbtrader.data.cache.fetch_yfinance_bars') as fetch:
-        got = load_bars(
-            'AAA',
-            source=DataSource.YFINANCE,
-            data_dir=tmp_path,
-            timespan=Timespan.D,
-            start=start,
-        )
-    fetch.assert_not_called()
-    assert got == bars[3:]
-
-
-def test_start_earlier_than_cache_fetches(tmp_path: Path) -> None:
-    bars = _series(30)
-    write_bars(bars_path(tmp_path, 'yfinance', 'AAA', Timespan.D), bars[20:])
-    with patch('wbtrader.data.cache.fetch_yfinance_bars', return_value=bars) as fetch:
-        got = load_bars(
-            'AAA',
-            source=DataSource.YFINANCE,
-            data_dir=tmp_path,
-            timespan=Timespan.D,
-            start=bars[0].timestamp,
-        )
-    fetch.assert_called_once()
-    assert got == bars
+    def test_webull_without_a_client_raises(self, tmp_path: Path) -> None:
+        with MarketDB.in_dir(tmp_path) as db, pytest.raises(ValueError, match='Webull client'):
+            load_bars(db, 'AAA', source=DataSource.WEBULL, timespan=Timespan.D, count=5)
 
 
 def test_history_paging_sends_epoch_millis_end_time() -> None:

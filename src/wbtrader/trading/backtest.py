@@ -36,6 +36,7 @@ from wbtrader.broker.paper_broker import PaperBroker
 from wbtrader.core.config import AppConfig
 from wbtrader.core.enums import Timespan
 from wbtrader.core.models import ZERO, BacktestStats, Bar
+from wbtrader.reference.view import ReferenceData
 from wbtrader.strategy.base import Strategy, StrategyContext
 from wbtrader.trading.engine import TradingEngine
 from wbtrader.trading.portfolio import Portfolio
@@ -119,6 +120,7 @@ def run_backtest(
     *,
     params: Mapping[str, float] | None = None,
     timespan: Timespan = Timespan.D,
+    reference: ReferenceData | None = None,
 ) -> BacktestStats:
     """Replay history through the live engine and report performance.
 
@@ -128,6 +130,8 @@ def run_backtest(
         config: Application configuration; paper settings supply starting cash.
         params: Strategy parameters to expose through the context.
         timespan: Bar interval, used to annualise returns.
+        reference: Universe reference data: supplies sectors to the sector cap and is
+            exposed to the strategy as ``ctx.reference``.
 
     Returns:
         Summary statistics, including the equity curve.
@@ -157,6 +161,7 @@ def run_backtest(
         portfolio=portfolio,
         config=config,
         on_batch_processed=lambda bars, pf: curve.append((bars[0].timestamp, pf.equity)),
+        reference=reference,
     )
     engine.set_context(StrategyContext(portfolio, params or {}, symbols=feed.symbols))
 
@@ -197,6 +202,7 @@ def _summarise(
         win_count=portfolio.win_count,
         loss_count=portfolio.loss_count,
         total_commission=portfolio.total_commission,
+        total_dividends=portfolio.total_dividends,
         equity_curve=list(equity_curve),
         trades=list(portfolio.closed_trades),
         open_positions=[replace(position) for position in portfolio.open_positions],
@@ -283,5 +289,6 @@ def format_stats(stats: BacktestStats) -> str:
             f'{"Wins / losses":<26}{wins_losses:>20}',
             f'{"Win rate":<26}{stats.win_rate_pct:>19.1f}%',
             f'{"Commission paid":<26}{stats.total_commission:>20,.2f}',
+            f'{"Dividends received":<26}{stats.total_dividends:>20,.2f}',
         ]
     )

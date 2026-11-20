@@ -34,6 +34,7 @@ from wbtrader.core.enums import BrakeState, OrderType, Side, SignalAction
 from wbtrader.core.errors import OrderRejectedError
 from wbtrader.core.models import ZERO, Bar, OrderRequest, RiskState, Signal
 from wbtrader.data.feed import BatchingFeed, MarketDataFeed, group_by_timestamp
+from wbtrader.reference.view import ReferenceData
 from wbtrader.strategy.base import Strategy, StrategyContext
 from wbtrader.trading.brake import DrawdownBrake
 from wbtrader.trading.portfolio import Portfolio
@@ -75,6 +76,7 @@ class TradingEngine:
         config: AppConfig,
         on_batch_processed: Callable[[Sequence[Bar], Portfolio], None] | None = None,
         sector_of: Callable[[str], str | None] | None = None,
+        reference: ReferenceData | None = None,
     ) -> None:
         """Initialise the engine.
 
@@ -89,6 +91,9 @@ class TradingEngine:
                 curve once per timestamp, which is why it can share this loop
                 rather than reimplement it.
             sector_of: Maps a symbol to its sector, for the per-sector position cap.
+                Defaults to the reference data's, when that is given.
+            reference: Universe reference data, exposed to the strategy as
+                ``ctx.reference``.
         """
         self._strategy = strategy
         self._feed = feed
@@ -98,12 +103,16 @@ class TradingEngine:
         self._brake = (
             DrawdownBrake(config.risk.drawdown_brake) if config.risk.drawdown_brake else None
         )
+        self._reference = reference
+        if sector_of is None and reference is not None:
+            sector_of = reference.sector_of
         self._risk = RiskManager(config.risk, portfolio, brake=self._brake, sector_of=sector_of)
         self._entries: dict[str, _Entry] = {}
         self._stops = StopManager(broker, portfolio)
         self._ctx = StrategyContext(portfolio, {}, symbols=feed.symbols)
         self._ctx.attach_stop_lookup(self._stops.price)
         self._ctx.attach_risk_state_lookup(self.risk_state)
+        self._ctx.attach_reference(reference)
         self._on_batch_processed = on_batch_processed
         self._stop_event = threading.Event()
         self._last_price: dict[str, Decimal] = {}
@@ -140,6 +149,7 @@ class TradingEngine:
         self._ctx = ctx
         self._ctx.attach_stop_lookup(self._stops.price)
         self._ctx.attach_risk_state_lookup(self.risk_state)
+        self._ctx.attach_reference(self._reference)
 
     # ----------------------------------------------------------------- #
     # Lifecycle
@@ -283,6 +293,11 @@ class TradingEngine:
         # before the strategy runs, so it sees the positions its last orders
         # produced and equity that reflects the whole cross-section.
         for bar in bars:
+            # Dividends go to whoever held going into the ex-date, so they are
+            # credited before this bar's fills change the position.
+            credited = self._portfolio.credit_dividend(bar.symbol, bar.dividend)
+            if credited:
+                logger.debug('Dividend on %s: %s credited', bar.symbol, credited)
             self._mark(bar.symbol, bar.close)
             self._broker.on_bar(bar)
             self._drain_fills()

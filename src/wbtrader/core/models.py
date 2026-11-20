@@ -24,6 +24,7 @@ from wbtrader.core.enums import (
 )
 
 ZERO = Decimal('0')
+ONE = Decimal('1')
 
 
 @dataclass(frozen=True, slots=True)
@@ -39,6 +40,17 @@ class Bar:
         close: Closing trade price.
         volume: Shares or contracts traded in the interval.
         timespan: The interval this bar covers.
+        adj_factor: Multiplier turning the price fields into total-return-adjusted
+            prices (they fold in every *later* dividend). ``1`` when the source
+            gives no dividend data or the bar is already adjusted.
+        split_scale: Multiplier turning the price fields into the prices actually
+            traded that day: ``traded = price * split_scale``. Greater than ``1``
+            on bars before a split, because the price fields are split-adjusted.
+        dividend: Cash dividend per share going ex on this bar, in the same
+            (split-adjusted) units as the price fields; ``0`` on other bars.
+
+    The price fields are what the broker fills against and the engine sizes with.
+    Indicators that should measure total return read the ``adj_*`` properties.
     """
 
     symbol: str
@@ -49,11 +61,44 @@ class Bar:
     close: Decimal
     volume: Decimal
     timespan: Timespan
+    adj_factor: Decimal = ONE
+    split_scale: Decimal = ONE
+    dividend: Decimal = ZERO
 
     def __post_init__(self) -> None:
         """Reject naive timestamps, which silently corrupt bar ordering."""
         if self.timestamp.tzinfo is None:
             raise ValueError(f'Bar timestamp must be timezone-aware: {self.timestamp!r}')
+
+    @property
+    def adj_open(self) -> Decimal:
+        """Open on a total-return-adjusted basis."""
+        return self.open * self.adj_factor
+
+    @property
+    def adj_high(self) -> Decimal:
+        """High on a total-return-adjusted basis."""
+        return self.high * self.adj_factor
+
+    @property
+    def adj_low(self) -> Decimal:
+        """Low on a total-return-adjusted basis."""
+        return self.low * self.adj_factor
+
+    @property
+    def adj_close(self) -> Decimal:
+        """Close on a total-return-adjusted basis, for signals and indicators."""
+        return self.close * self.adj_factor
+
+    @property
+    def traded_close(self) -> Decimal:
+        """The close as it actually printed that day, before any later split."""
+        return self.close * self.split_scale
+
+    @property
+    def dollar_volume(self) -> Decimal:
+        """Traded value; unchanged by splits, so comparable across history."""
+        return self.close * self.volume
 
     @property
     def typical_price(self) -> Decimal:
@@ -276,6 +321,8 @@ class Position:
     trough_price: Decimal = ZERO
     """Highest and lowest marked price since the holding was opened."""
     entry_reason: str = ''
+    dividends: Decimal = ZERO
+    """Dividends received while the currently open quantity was held."""
 
     @property
     def is_flat(self) -> bool:
@@ -314,8 +361,9 @@ class Position:
 class ClosedTrade:
     """A round trip: quantity closed out of a position, with its realised profit.
 
-    ``profit`` is gross of commission; :attr:`net_profit` subtracts the entry and
-    exit commission attributed to the closed quantity. The excursion figures are
+    ``profit`` is the price move only, gross of commission and dividends;
+    :attr:`net_profit` adds the dividends received and subtracts the entry and exit
+    commission attributed to the closed quantity. The excursion figures are
     measured on marked prices (bar closes and fill prices), so they are
     approximations of the true intrabar extremes.
     """
@@ -337,11 +385,13 @@ class ClosedTrade:
     """Worst unrealised drawdown reached while the trade was open, in percent."""
     entry_reason: str = ''
     exit_reason: str = ''
+    dividends: Decimal = ZERO
+    """Dividends received on the closed quantity while it was held."""
 
     @property
     def is_win(self) -> bool:
         """Whether the round trip finished profitable."""
-        return self.profit > ZERO
+        return self.profit + self.dividends > ZERO
 
     @property
     def commission(self) -> Decimal:
@@ -351,7 +401,7 @@ class ClosedTrade:
     @property
     def net_profit(self) -> Decimal:
         """Profit after commission."""
-        return self.profit - self.commission
+        return self.profit + self.dividends - self.commission
 
     @property
     def entry_value(self) -> Decimal:
@@ -409,6 +459,7 @@ class BacktestStats:
     win_count: int = 0
     loss_count: int = 0
     total_commission: Decimal = ZERO
+    total_dividends: Decimal = ZERO
     equity_curve: list[tuple[datetime, Decimal]] = field(default_factory=list)
     trades: list[ClosedTrade] = field(default_factory=list)
     """Every round trip closed during the replay, in closing order."""
@@ -434,6 +485,7 @@ def utc_now() -> datetime:
 
 
 __all__ = [
+    'ONE',
     'ZERO',
     'AccountBalance',
     'AccountInfo',

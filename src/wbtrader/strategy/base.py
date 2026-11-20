@@ -29,6 +29,7 @@ from typing import TYPE_CHECKING, cast
 from wbtrader.core.models import ZERO, Bar, Fill, Position, RiskState, Signal
 
 if TYPE_CHECKING:
+    from wbtrader.reference.view import ReferenceData
     from wbtrader.trading.portfolio import Portfolio
 
 logger = logging.getLogger(__name__)
@@ -61,6 +62,7 @@ class StrategyContext:
         self._now: datetime | None = None
         self._stop_lookup: Callable[[str], Decimal | None] | None = None
         self._risk_state_lookup: Callable[[], RiskState] | None = None
+        self._reference: ReferenceData | None = None
 
     @property
     def params(self) -> Mapping[str, float]:
@@ -190,6 +192,22 @@ class StrategyContext:
             lookup: Function returning the current risk state.
         """
         self._risk_state_lookup = lookup
+
+    @property
+    def reference(self) -> ReferenceData | None:
+        """Sector, kind and point-in-time membership for the universe.
+
+        ``None`` when no universe has been loaded.
+        """
+        return self._reference
+
+    def attach_reference(self, reference: ReferenceData | None) -> None:
+        """Connect reference data. Called by the engine, not by strategies.
+
+        Args:
+            reference: The universe view, or ``None``.
+        """
+        self._reference = reference
 
     def set_now(self, timestamp: datetime) -> None:
         """Advance the context clock to the bar being processed.

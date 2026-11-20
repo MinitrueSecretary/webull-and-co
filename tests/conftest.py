@@ -5,7 +5,7 @@ Everything here is offline: no network, no SDK, no credentials.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
@@ -14,6 +14,8 @@ import pytest
 from wbtrader.core.config import AppConfig, DataConfig, ExecutionConfig, PaperConfig, RiskConfig
 from wbtrader.core.enums import Timespan
 from wbtrader.core.models import Bar
+from wbtrader.data.records import CorporateEvent
+from wbtrader.data.yfinance_source import Fetcher, YahooSeries
 
 
 def make_bar(
@@ -106,3 +108,42 @@ def app_config(paper_config: PaperConfig) -> AppConfig:
             max_daily_loss=None,
         ),
     )
+
+
+FetchCalls = list[tuple[list[str], datetime]]
+
+
+def fake_fetcher(
+    bars_by_symbol: Mapping[str, list[Bar]],
+    calls: FetchCalls,
+    *,
+    splits: Mapping[str, list[CorporateEvent]] | None = None,
+    dividends: Mapping[str, list[CorporateEvent]] | None = None,
+) -> Fetcher:
+    """Build a stand-in for the Yahoo downloader that records each request.
+
+    Args:
+        bars_by_symbol: What each symbol "downloads" as.
+        calls: Filled with ``(symbols, start)`` for every request made.
+        splits: Split events to return per symbol.
+        dividends: Dividend events to return per symbol.
+
+    Returns:
+        A function with the downloader's signature.
+    """
+
+    def fetch(
+        symbols: Sequence[str], *, timespan: Timespan, start: datetime, **_kw: object
+    ) -> dict[str, YahooSeries]:
+        calls.append((list(symbols), start))
+        return {
+            s: YahooSeries(
+                bars=list(bars_by_symbol[s]),
+                splits=list((splits or {}).get(s, [])),
+                dividends=list((dividends or {}).get(s, [])),
+            )
+            for s in symbols
+            if s in bars_by_symbol
+        }
+
+    return fetch

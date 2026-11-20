@@ -32,6 +32,7 @@ class Portfolio:
         positions: Open positions keyed by symbol.
         closed_trades: Completed round trips, used for win-rate statistics.
         total_commission: Commission paid across the session.
+        total_dividends: Dividends received across the session.
     """
 
     cash: Decimal
@@ -39,6 +40,7 @@ class Portfolio:
     positions: dict[str, Position] = field(default_factory=dict)
     closed_trades: list[ClosedTrade] = field(default_factory=list)
     total_commission: Decimal = ZERO
+    total_dividends: Decimal = ZERO
 
     def __post_init__(self) -> None:
         """Default the baseline to the opening cash balance."""
@@ -137,6 +139,29 @@ class Portfolio:
         for symbol, price in prices.items():
             self.mark(symbol, price)
 
+    def credit_dividend(self, symbol: str, per_share: Decimal) -> Decimal:
+        """Credit the dividend on a position held going into an ex-date.
+
+        Longs receive cash; shorts pay it. Call this before applying that day's
+        fills: holding at the *close before* the ex-date is what earns the
+        dividend, so a buy filling at the ex-date open does not.
+
+        Args:
+            symbol: Instrument ticker.
+            per_share: Dividend per share, in the units positions are held in.
+
+        Returns:
+            The cash credited (negative for a short), zero when flat.
+        """
+        position = self.positions.get(symbol)
+        if position is None or position.quantity == ZERO or per_share <= ZERO:
+            return ZERO
+        amount = position.quantity * per_share
+        self.cash += amount
+        self.total_dividends += amount
+        position.dividends += amount
+        return amount
+
     def apply_fill(self, fill: Fill) -> None:
         """Apply an execution to cash and positions.
 
@@ -210,6 +235,7 @@ class Portfolio:
         # Entry commission is attributed pro rata to the quantity being closed, and
         # the fill's commission is split between the closing and any opening leg.
         entry_commission = position.open_commission * closing / held
+        dividends = position.dividends * closing / held
         exit_commission = fill.commission * closing / abs(delta)
         entry = position.average_price
 
@@ -230,6 +256,7 @@ class Portfolio:
                 max_adverse_pct=_excursion_pct(position, entry, favourable=False),
                 entry_reason=position.entry_reason,
                 exit_reason=fill.reason,
+                dividends=dividends,
             )
         )
 
@@ -242,12 +269,15 @@ class Portfolio:
             position.peak_price = ZERO
             position.trough_price = ZERO
             position.entry_reason = ''
+            position.dividends = ZERO
         elif (remaining > ZERO) == (position.quantity > ZERO):
             # Still on the same side: the average is unchanged by a partial close.
             position.quantity = remaining
             position.open_commission -= entry_commission
+            position.dividends -= dividends
         else:
             # Flipped through zero: the new leg starts fresh at the fill price.
+            position.dividends = ZERO
             self._open(position, remaining, fill, fill.commission - exit_commission)
 
     def apply_fills(self, fills: Iterable[Fill]) -> None:

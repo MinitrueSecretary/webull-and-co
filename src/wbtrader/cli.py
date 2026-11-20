@@ -30,9 +30,18 @@ from wbtrader.core.enums import Category, OrderType, Side, Timespan
 from wbtrader.core.errors import WbTraderError
 from wbtrader.core.logging_setup import configure_logging
 from wbtrader.core.models import OrderRequest
-from wbtrader.data.cache import DataSource, load_bars_multi
+from wbtrader.data.adjust import PriceView
+from wbtrader.data.cache import DataSource, load_bars_multi, read_series
+from wbtrader.data.db import MarketDB
 from wbtrader.data.feed import build_feed
-from wbtrader.data.store import DEFAULT_DATA_DIR
+from wbtrader.data.store import DEFAULT_DATA_DIR, write_bars
+from wbtrader.data.update import YAHOO, update_symbols
+from wbtrader.data.validate import soft_findings
+from wbtrader.reference.config import DEFAULT_UNIVERSE_PATH, load_universe_config
+from wbtrader.reference.history import import_membership_csv
+from wbtrader.reference.refresh import refresh_universe
+from wbtrader.reference.sources import fetch_sp500
+from wbtrader.reference.view import ReferenceData
 from wbtrader.strategy.base import Strategy, StrategyContext
 from wbtrader.strategy.registry import available, get_strategy
 from wbtrader.trading.backtest import format_stats, run_backtest
@@ -48,7 +57,24 @@ app = typer.Typer(
     context_settings={'help_option_names': ['-h', '--help']},
 )
 
+data_app = typer.Typer(
+    help='Maintain the local market-data store.',
+    no_args_is_help=True,
+    context_settings={'help_option_names': ['-h', '--help']},
+)
+app.add_typer(data_app, name='data')
+
+universe_app = typer.Typer(
+    help='Maintain the trading universe: constituents, sectors, ETFs.',
+    no_args_is_help=True,
+    context_settings={'help_option_names': ['-h', '--help']},
+)
+app.add_typer(universe_app, name='universe')
+
 logger = logging.getLogger(__name__)
+
+_TOLERANT_ABOVE = 12
+"""Symbol lists longer than this skip unloadable symbols instead of aborting."""
 
 ConfigOption = Annotated[
     Path | None,
@@ -117,10 +143,25 @@ def _client() -> WebullClient:
     return WebullClient(settings)
 
 
+def _load_reference(data_dir: Path) -> ReferenceData | None:
+    """Load the stored universe, if a refresh has ever been run.
+
+    Args:
+        data_dir: Folder holding the market-data store.
+
+    Returns:
+        The reference data, or ``None`` when no universe is stored.
+    """
+    with MarketDB.in_dir(data_dir) as db:
+        reference = ReferenceData.load(db)
+    return None if reference.is_empty else reference
+
+
 def _resolve_strategy(
     config: AppConfig,
     name: str,
     symbols_csv: str | None,
+    reference: ReferenceData | None = None,
 ) -> tuple[Strategy, StrategyConfig]:
     """Build a strategy instance from config, with optional symbol override.
 
@@ -131,12 +172,13 @@ def _resolve_strategy(
         config: Application configuration.
         name: Strategy name, either a config key or a registry name.
         symbols_csv: Comma-separated symbol override from the command line.
+        reference: Universe data, used to expand ``@tag`` entries such as ``@sp500``.
 
     Returns:
         The instantiated strategy and the configuration used to build it.
 
     Raises:
-        typer.Exit: If no symbols can be determined.
+        typer.Exit: If no symbols can be determined, or a token cannot be expanded.
     """
     entry = config.strategies.get(name)
     if entry is None:
@@ -145,6 +187,20 @@ def _resolve_strategy(
     if symbols_csv:
         symbols = [s.strip().upper() for s in symbols_csv.split(',') if s.strip()]
         entry = entry.model_copy(update={'symbols': symbols})
+
+    if any(s.startswith('@') for s in entry.symbols):
+        if reference is None:
+            typer.secho(
+                'Symbols use an @tag but no universe is stored; run `wbtrader universe refresh`.',
+                fg=typer.colors.RED,
+                err=True,
+            )
+            raise typer.Exit(code=2)
+        try:
+            entry = entry.model_copy(update={'symbols': reference.expand(entry.symbols)})
+        except ValueError as exc:
+            typer.secho(str(exc), fg=typer.colors.RED, err=True)
+            raise typer.Exit(code=2) from exc
 
     if not entry.symbols:
         typer.secho(
@@ -403,10 +459,20 @@ def backtest(
         raise typer.Exit(code=2)
 
     app_config = _bootstrap(config, log_level)
-    instance, entry = _resolve_strategy(app_config, strategy, symbols)
+    reference = _load_reference(data_dir)
+    instance, entry = _resolve_strategy(app_config, strategy, symbols, reference)
+    # A broad universe will always have a few symbols that cannot be loaded, so
+    # tolerate those; an explicit short list failing is more likely a typo.
+    tolerant = len(entry.symbols) > _TOLERANT_ABOVE
+    failures: dict[str, str] = {}
 
     what = f'bars since {start:%Y-%m-%d}' if start else f'{count} bars'
-    typer.echo(f'Loading {timespan.value} {what} for {", ".join(entry.symbols)}...')
+    names = (
+        ', '.join(entry.symbols)
+        if len(entry.symbols) <= _TOLERANT_ABOVE
+        else (f'{len(entry.symbols)} symbols')
+    )
+    typer.echo(f'Loading {timespan.value} {what} for {names}...')
     try:
         bars = load_bars_multi(
             entry.symbols,
@@ -418,13 +484,23 @@ def backtest(
             category=category,
             refresh=refresh,
             client_factory=_client,
+            failures=failures if tolerant else None,
         )
     except WbTraderError as exc:
         typer.secho(f'Could not load bars: {exc}', fg=typer.colors.RED, err=True)
         raise typer.Exit(code=1) from exc
 
     loaded = {symbol: len(series) for symbol, series in bars.items()}
-    typer.echo(f'Loaded: {loaded}')
+    if tolerant:
+        typer.echo(f'Loaded {sum(1 for n in loaded.values() if n)} symbols with data.')
+        if failures:
+            sample = ', '.join(sorted(failures)[:8])
+            typer.secho(
+                f'{len(failures)} symbols could not be loaded and were skipped: {sample}...',
+                fg=typer.colors.YELLOW,
+            )
+    else:
+        typer.echo(f'Loaded: {loaded}')
     if not any(loaded.values()):
         typer.secho('No bars were returned; nothing to replay.', fg=typer.colors.RED, err=True)
         raise typer.Exit(code=1)
@@ -436,6 +512,7 @@ def backtest(
             app_config,
             params=entry.params,
             timespan=timespan,
+            reference=reference,
         )
     except ValueError as exc:
         typer.secho(str(exc), fg=typer.colors.RED, err=True)
@@ -451,6 +528,315 @@ def backtest(
             typer.secho(str(exc), fg=typer.colors.RED, err=True)
             raise typer.Exit(code=2) from exc
         typer.echo(f'\nTrade report: {written} trades written to {report}')
+
+
+# --------------------------------------------------------------------------- #
+# Market-data store
+# --------------------------------------------------------------------------- #
+
+
+def _symbols_from(symbols: str | None, symbols_file: Path | None) -> list[str]:
+    """Collect tickers from a comma-separated string and/or a one-per-line file.
+
+    Args:
+        symbols: Comma-separated tickers.
+        symbols_file: Text file with one ticker per line; ``#`` starts a comment.
+
+    Returns:
+        Upper-cased, de-duplicated tickers in the order given.
+
+    Raises:
+        typer.Exit: If neither source names a ticker.
+    """
+    found: list[str] = []
+    if symbols:
+        found.extend(s.strip().upper() for s in symbols.split(',') if s.strip())
+    if symbols_file is not None:
+        for line in symbols_file.read_text(encoding='utf-8').splitlines():
+            token = line.split('#', 1)[0].strip().upper()
+            if token:
+                found.append(token)
+    unique = list(dict.fromkeys(found))
+    if not unique:
+        typer.secho(
+            'Give --symbols AAPL,MSFT and/or --symbols-file.', fg=typer.colors.RED, err=True
+        )
+        raise typer.Exit(code=2)
+    return unique
+
+
+@data_app.command('update')
+def data_update(
+    symbols: Annotated[
+        str | None, typer.Option('--symbols', help='Comma-separated tickers.')
+    ] = None,
+    symbols_file: Annotated[
+        Path | None, typer.Option('--symbols-file', help='File with one ticker per line.')
+    ] = None,
+    start: Annotated[
+        datetime,
+        typer.Option(formats=['%Y-%m-%d'], help='Earliest date wanted (YYYY-MM-DD).'),
+    ] = datetime(2005, 1, 1),
+    timespan: Annotated[Timespan, typer.Option(help='Bar interval.')] = Timespan.D,
+    full: Annotated[
+        bool, typer.Option('--full', help='Re-download everything from --start.')
+    ] = False,
+    data_dir: DataDirOption = DEFAULT_DATA_DIR,
+    log_level: LogLevelOption = None,
+) -> None:
+    """Download or refresh Yahoo bars, splits and dividends in bulk.
+
+    Symbols already stored fetch only what is new; new ones fetch from --start.
+    """
+    configure_logging(log_level or 'INFO', log_file=Path('logs/wbtrader.log'))
+    tickers = _symbols_from(symbols, symbols_file)
+    typer.echo(f'Updating {len(tickers)} symbols ({timespan.value}) from {start:%Y-%m-%d}...')
+    with MarketDB.in_dir(data_dir) as db:
+        report = update_symbols(
+            db, tickers, start=start.replace(tzinfo=UTC), timespan=timespan, full=full
+        )
+    typer.echo(
+        f'{len(report.updated)} updated, {len(report.unchanged)} already current, '
+        f'{len(report.failed)} failed; {report.dropped_bars} bad bars dropped, '
+        f'{report.findings} findings (see `wbtrader data validate`).'
+    )
+    for symbol, reason in report.failed.items():
+        typer.secho(f'  {symbol}: {reason}', fg=typer.colors.YELLOW, err=True)
+    if report.failed and not report.updated:
+        raise typer.Exit(code=1)
+
+
+@data_app.command('status')
+def data_status(
+    symbols: Annotated[
+        str | None, typer.Option('--symbols', help='Comma-separated tickers; default all.')
+    ] = None,
+    timespan: Annotated[Timespan, typer.Option(help='Bar interval.')] = Timespan.D,
+    data_dir: DataDirOption = DEFAULT_DATA_DIR,
+) -> None:
+    """Show what is stored: coverage, age, events and recorded findings."""
+    wanted = {s.strip().upper() for s in symbols.split(',') if s.strip()} if symbols else None
+    with MarketDB.in_dir(data_dir) as db:
+        rows = [
+            m
+            for m in db.list_series(source=YAHOO, timespan=timespan)
+            if wanted is None or m.symbol in wanted
+        ]
+        if not rows:
+            typer.echo('Nothing stored yet. Run `wbtrader data update`.')
+            return
+        today = datetime.now(UTC)
+        typer.echo(
+            f'{"symbol":<8}{"first":<12}{"last":<12}{"bars":>7}{"age":>6}  splits  divs  issues'
+        )
+        for meta in rows:
+            issues = len(db.read_issues(YAHOO, meta.symbol, timespan))
+            typer.echo(
+                f'{meta.symbol:<8}{meta.first_ts:%Y-%m-%d}  {meta.last_ts:%Y-%m-%d}  '
+                f'{meta.bar_count:>7}{(today - meta.last_ts).days:>5}d  '
+                f'{len(db.read_splits(YAHOO, meta.symbol)):>6}  '
+                f'{len(db.read_dividends(YAHOO, meta.symbol)):>4}  {issues:>6}'
+            )
+
+
+@data_app.command('validate')
+def data_validate(
+    symbols: Annotated[
+        str | None, typer.Option('--symbols', help='Comma-separated tickers; default all.')
+    ] = None,
+    timespan: Annotated[Timespan, typer.Option(help='Bar interval.')] = Timespan.D,
+    data_dir: DataDirOption = DEFAULT_DATA_DIR,
+) -> None:
+    """Re-check stored series and list what looks wrong."""
+    wanted = {s.strip().upper() for s in symbols.split(',') if s.strip()} if symbols else None
+    total = 0
+    with MarketDB.in_dir(data_dir) as db:
+        calendar = {b.timestamp for b in db.read_bars(YAHOO, 'SPY', timespan)} or None
+        for meta in db.list_series(source=YAHOO, timespan=timespan):
+            if wanted is not None and meta.symbol not in wanted:
+                continue
+            bars = db.read_bars(YAHOO, meta.symbol, timespan)
+            found = soft_findings(
+                bars,
+                db.read_splits(YAHOO, meta.symbol),
+                reference_stamps=calendar if meta.symbol != 'SPY' else None,
+            )
+            db.replace_issues(YAHOO, meta.symbol, timespan, found, detected_at=datetime.now(UTC))
+            for issue in found:
+                when = f'{issue.timestamp:%Y-%m-%d}' if issue.timestamp else '-'
+                typer.echo(f'{meta.symbol:<8}{issue.kind:<8}{when:<12}{issue.detail}')
+            total += len(found)
+    typer.echo(f'{total} findings.')
+
+
+@data_app.command('export')
+def data_export(
+    symbol: Annotated[str, typer.Argument(help='Ticker to export.')],
+    out: Annotated[Path, typer.Option('--out', '-o', help='CSV file to write.')],
+    view: Annotated[PriceView, typer.Option(help='Price basis.')] = PriceView.TOTAL_RETURN,
+    timespan: Annotated[Timespan, typer.Option(help='Bar interval.')] = Timespan.D,
+    data_dir: DataDirOption = DEFAULT_DATA_DIR,
+) -> None:
+    """Write one stored series to a CSV file, for inspection."""
+    with MarketDB.in_dir(data_dir) as db:
+        bars = read_series(db, YAHOO, symbol.upper(), timespan, view)
+    if not bars:
+        typer.secho(f'No stored {timespan.value} bars for {symbol.upper()}.', fg=typer.colors.RED)
+        raise typer.Exit(code=1)
+    write_bars(out, bars)
+    typer.echo(f'{len(bars)} {view.value} bars written to {out}')
+
+
+# --------------------------------------------------------------------------- #
+# Universe reference data
+# --------------------------------------------------------------------------- #
+
+UniverseConfigOption = Annotated[
+    Path,
+    typer.Option('--universe-config', help='Path to the universe YAML file.'),
+]
+TagOption = Annotated[
+    list[str] | None,
+    typer.Option('--tag', '-t', help='Group to include; repeat for several. Default: all.'),
+]
+
+
+@universe_app.command('refresh')
+def universe_refresh(
+    universe_config: UniverseConfigOption = DEFAULT_UNIVERSE_PATH,
+    offline: Annotated[
+        bool,
+        typer.Option('--offline', help='Apply the config file only; skip the S&P 500 download.'),
+    ] = False,
+    data_dir: DataDirOption = DEFAULT_DATA_DIR,
+) -> None:
+    """Refresh S&P 500 membership from Wikipedia and apply the universe config.
+
+    Run it regularly: each refresh records which names have left the index since
+    the last one, which is how point-in-time membership accumulates.
+    """
+    try:
+        cfg = load_universe_config(universe_config)
+    except ValueError as exc:
+        typer.secho(f'{universe_config}: {exc}', fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=2) from exc
+
+    constituents = None
+    if not offline:
+        try:
+            constituents = fetch_sp500()
+        except WbTraderError as exc:
+            typer.secho(f'{exc}\nKept the previous snapshot.', fg=typer.colors.RED, err=True)
+            raise typer.Exit(code=1) from exc
+
+    with MarketDB.in_dir(data_dir) as db:
+        report = refresh_universe(db, constituents, cfg)
+        total = len(ReferenceData.load(db).symbols_ever())
+    if constituents is not None:
+        typer.echo(
+            f'S&P 500: {report.total_sp500} members; {len(report.joined)} new to the store, '
+            f'{len(report.removed)} removed since the last refresh.'
+        )
+        for symbol in report.removed:
+            typer.echo(f'  removed: {symbol}')
+    typer.echo(
+        f'{report.config_symbols} ETFs/extras applied from {universe_config}; '
+        f'{total} symbols in all.'
+    )
+
+
+@universe_app.command('show')
+def universe_show(
+    tag: TagOption = None,
+    on: Annotated[
+        datetime | None,
+        typer.Option(
+            '--on', formats=['%Y-%m-%d'], help='Membership as of this date (default: today).'
+        ),
+    ] = None,
+    data_dir: DataDirOption = DEFAULT_DATA_DIR,
+) -> None:
+    """Summarise the universe: members on a date, by sector."""
+    with MarketDB.in_dir(data_dir) as db:
+        reference = ReferenceData.load(db)
+    if reference.is_empty:
+        typer.echo('No universe stored. Run `wbtrader universe refresh`.')
+        return
+    day = (on or datetime.now(UTC)).date()
+    members = reference.members(day, tag)
+    typer.echo(f'{len(members)} members on {day}' + (f' in {", ".join(tag)}' if tag else ''))
+    for sector, count in sorted(reference.sector_counts(members).items(), key=lambda kv: -kv[1]):
+        typer.echo(f'  {sector:<26}{count:>5}')
+
+
+@universe_app.command('symbols')
+def universe_symbols(
+    tag: TagOption = None,
+    on: Annotated[
+        datetime | None,
+        typer.Option(
+            '--on',
+            formats=['%Y-%m-%d'],
+            help='Only members on this date. Default: every symbol ever a member.',
+        ),
+    ] = None,
+    data_dir: DataDirOption = DEFAULT_DATA_DIR,
+) -> None:
+    """Print tickers, one per line; pipe into `data update --symbols-file`."""
+    with MarketDB.in_dir(data_dir) as db:
+        reference = ReferenceData.load(db)
+    found = reference.members(on, tag) if on else reference.symbols_ever(tag)
+    for symbol in found:
+        typer.echo(symbol)
+
+
+@universe_app.command('import-history')
+def universe_import_history(
+    file: Annotated[Path, typer.Argument(help='CSV with columns symbol,start,end[,sector,name].')],
+    tag: Annotated[str, typer.Option(help='Group the intervals belong to.')] = 'sp500',
+    data_dir: DataDirOption = DEFAULT_DATA_DIR,
+) -> None:
+    """Import historical membership intervals, to remove survivorship bias."""
+    try:
+        with MarketDB.in_dir(data_dir) as db:
+            count = import_membership_csv(db, file, tag=tag)
+    except (WbTraderError, OSError) as exc:
+        typer.secho(f'{file}: {exc}', fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=1) from exc
+    typer.echo(f'{count} membership intervals imported into {tag!r}.')
+
+
+@universe_app.command('status')
+def universe_status(
+    tag: TagOption = None,
+    timespan: Annotated[Timespan, typer.Option(help='Bar interval to check.')] = Timespan.D,
+    data_dir: DataDirOption = DEFAULT_DATA_DIR,
+) -> None:
+    """Compare the universe with what price data is stored."""
+    with MarketDB.in_dir(data_dir) as db:
+        reference = ReferenceData.load(db)
+        wanted = reference.symbols_ever(tag)
+        stored = {m.symbol: m for m in db.list_series(source=YAHOO, timespan=timespan)}
+    if not wanted:
+        typer.echo('No universe stored. Run `wbtrader universe refresh`.')
+        return
+    missing = [s for s in wanted if s not in stored]
+    unknown_sector = [s for s in wanted if reference.sector_of(s) is None]
+    typer.echo(
+        f'{len(wanted)} symbols in the universe; {len(wanted) - len(missing)} have price data.'
+    )
+    if missing:
+        typer.secho(
+            f'{len(missing)} missing; run `wbtrader universe symbols | wbtrader data update '
+            f'--symbols-file /dev/stdin`. First: {", ".join(missing[:10])}',
+            fg=typer.colors.YELLOW,
+        )
+    if unknown_sector:
+        typer.secho(
+            f'{len(unknown_sector)} have no sector and will be blocked by the sector cap: '
+            f'{", ".join(unknown_sector[:10])}',
+            fg=typer.colors.YELLOW,
+        )
 
 
 # --------------------------------------------------------------------------- #

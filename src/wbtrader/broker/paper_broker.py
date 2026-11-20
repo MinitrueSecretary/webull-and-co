@@ -185,6 +185,9 @@ class PaperBroker:
         Args:
             bar: The bar that just closed.
         """
+        # Holders going into the ex-date earn the dividend, so credit it before this
+        # bar's fills change the position.
+        self._portfolio.credit_dividend(bar.symbol, bar.dividend)
         self._portfolio.mark(bar.symbol, bar.close)
 
         for client_order_id, (request, order) in list(self._resting.items()):

@@ -1,0 +1,61 @@
+# The hand-maintained part of the trading universe. See `wbtrader universe --help`.
+#
+# S&P 500 constituents are not listed here: `wbtrader universe refresh` reads them
+# from Wikipedia and records joiners and leavers over time. This file holds what
+# cannot be scraped reliably: ETFs, their sector labels, and stocks outside the index.
+#
+# Every instrument needs a sector. Real GICS names are used where an ETF maps onto
+# one; otherwise a pseudo-sector (Broad Market, International, Fixed Income,
+# Commodities) so the per-sector position cap still applies to it.
+
+etfs:
+  # Broad market
+  - {symbol: SPY, name: SPDR S&P 500 ETF Trust, sector: Broad Market, tags: [broad, benchmark]}
+  - {symbol: QQQ, name: Invesco QQQ Trust, sector: Broad Market, tags: [broad]}
+  - {symbol: IWM, name: iShares Russell 2000 ETF, sector: Broad Market, tags: [broad]}
+  - {symbol: MDY, name: SPDR S&P MidCap 400 ETF, sector: Broad Market, tags: [broad]}
+
+  # The 11 sector SPDRs
+  - {symbol: XLK, name: Technology Select Sector SPDR, sector: Information Technology, tags: [sector_etf]}
+  - {symbol: XLF, name: Financial Select Sector SPDR, sector: Financials, tags: [sector_etf]}
+  - {symbol: XLV, name: Health Care Select Sector SPDR, sector: Health Care, tags: [sector_etf]}
+  - {symbol: XLE, name: Energy Select Sector SPDR, sector: Energy, tags: [sector_etf]}
+  - {symbol: XLI, name: Industrial Select Sector SPDR, sector: Industrials, tags: [sector_etf]}
+  - {symbol: XLY, name: Consumer Discretionary Select Sector SPDR, sector: Consumer Discretionary, tags: [sector_etf]}
+  - {symbol: XLP, name: Consumer Staples Select Sector SPDR, sector: Consumer Staples, tags: [sector_etf]}
+  - {symbol: XLU, name: Utilities Select Sector SPDR, sector: Utilities, tags: [sector_etf]}
+  - {symbol: XLB, name: Materials Select Sector SPDR, sector: Materials, tags: [sector_etf]}
+  - {symbol: XLRE, name: Real Estate Select Sector SPDR, sector: Real Estate, tags: [sector_etf]}
+  - {symbol: XLC, name: Communication Services Select Sector SPDR, sector: Communication Services, tags: [sector_etf]}
+
+  # Thematic / industry
+  - {symbol: SMH, name: VanEck Semiconductor ETF, sector: Information Technology, tags: [thematic]}
+  - {symbol: XBI, name: SPDR S&P Biotech ETF, sector: Health Care, tags: [thematic]}
+  - {symbol: ITB, name: iShares U.S. Home Construction ETF, sector: Consumer Discretionary, tags: [thematic]}
+  - {symbol: KRE, name: SPDR S&P Regional Banking ETF, sector: Financials, tags: [thematic]}
+
+  # International
+  - {symbol: EFA, name: iShares MSCI EAFE ETF, sector: International, tags: [international]}
+  - {symbol: EEM, name: iShares MSCI Emerging Markets ETF, sector: International, tags: [international]}
+
+  # Defensive set, used only by the regime overlay
+  - {symbol: SGOV, name: iShares 0-3 Month Treasury Bond ETF, sector: Fixed Income, tags: [defensive, cash]}
+  - {symbol: BIL, name: SPDR Bloomberg 1-3 Month T-Bill ETF, sector: Fixed Income, tags: [defensive, cash]}
+  - {symbol: SHY, name: iShares 1-3 Year Treasury Bond ETF, sector: Fixed Income, tags: [defensive]}
+  - {symbol: IEF, name: iShares 7-10 Year Treasury Bond ETF, sector: Fixed Income, tags: [defensive, benchmark]}
+  - {symbol: TLT, name: iShares 20+ Year Treasury Bond ETF, sector: Fixed Income, tags: [defensive]}
+  - {symbol: GLD, name: SPDR Gold Shares, sector: Commodities, tags: [defensive]}
+
+# Stocks outside the S&P 500 to include anyway. DRAFT: please review. Nasdaq-100
+# membership could not be read automatically, so these are the usual non-S&P names;
+# check them against the current index before relying on the list. `member_from`
+# is omitted, which means "always a member".
+extras:
+  - {symbol: ASML, name: ASML Holding, sector: Information Technology, tags: [nasdaq100]}
+  - {symbol: ARM, name: Arm Holdings, sector: Information Technology, tags: [nasdaq100]}
+  - {symbol: MELI, name: MercadoLibre, sector: Consumer Discretionary, tags: [nasdaq100]}
+  - {symbol: PDD, name: PDD Holdings, sector: Consumer Discretionary, tags: [nasdaq100]}
+  - {symbol: TSM, name: Taiwan Semiconductor Manufacturing, sector: Information Technology}
+
+# Symbols barred from trading even if they are index members.
+exclude: []
