@@ -22,6 +22,9 @@
 - Docstrings: Use Google-style docstrings for all modules, classes, and public functions.
 - Strings: Use f-strings for formatting, use single quotations for single-line strings.
 
+## Documentation
+- Documents about the system are in docs/ folder.
+- Document should be maintained and updated every time new code is pushed.
 
 ## DO NOT (Anti-Patterns to Avoid)
 - NEVER use wildcard imports (`from module import *`).
