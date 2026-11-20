@@ -50,14 +50,28 @@ class ReplayFeed:
     Splitting the history into a warm-up prefix and a replay suffix is what keeps
     the backtest honest: indicators see the prefix, but the strategy cannot trade
     on it, exactly as at a live start-up.
+
+    The split is by count (the first ``warmup_bars`` of each symbol) or, better
+    for a universe of symbols with different histories, by date: everything
+    before ``replay_start`` is warm-up and everything from it is replayed. A
+    symbol that lists after ``replay_start`` simply has no warm-up.
     """
 
-    def __init__(self, bars: Mapping[str, Sequence[Bar]], warmup_bars: int) -> None:
+    def __init__(
+        self,
+        bars: Mapping[str, Sequence[Bar]],
+        warmup_bars: int = 0,
+        *,
+        replay_start: datetime | None = None,
+    ) -> None:
         """Initialise the feed.
 
         Args:
             bars: Historical bars per symbol, oldest first.
-            warmup_bars: Bars per symbol reserved for indicator priming.
+            warmup_bars: Bars per symbol reserved for indicator priming. Ignored
+                when ``replay_start`` is given.
+            replay_start: First timestamp to replay (timezone-aware). Earlier bars
+                are warm-up.
         """
         self._symbols = list(bars)
         self._warmup: dict[str, list[Bar]] = {}
@@ -65,7 +79,10 @@ class ReplayFeed:
 
         for symbol, series in bars.items():
             ordered = sorted(series, key=lambda bar: bar.timestamp)
-            split = min(warmup_bars, len(ordered))
+            if replay_start is not None:
+                split = sum(1 for bar in ordered if bar.timestamp < replay_start)
+            else:
+                split = min(warmup_bars, len(ordered))
             self._warmup[symbol] = ordered[:split]
             replay.extend(ordered[split:])
 
@@ -121,6 +138,7 @@ def run_backtest(
     params: Mapping[str, float] | None = None,
     timespan: Timespan = Timespan.D,
     reference: ReferenceData | None = None,
+    replay_start: datetime | None = None,
 ) -> BacktestStats:
     """Replay history through the live engine and report performance.
 
@@ -132,6 +150,10 @@ def run_backtest(
         timespan: Bar interval, used to annualise returns.
         reference: Universe reference data: supplies sectors to the sector cap and is
             exposed to the strategy as ``ctx.reference``.
+        replay_start: First date to trade. Bars before it prime the strategy but
+            cannot be traded or counted in the statistics. When omitted, the first
+            ``data.warmup_bars`` (or ``required_history``) bars of each symbol are
+            held back instead.
 
     Returns:
         Summary statistics, including the equity curve.
@@ -140,9 +162,14 @@ def run_backtest(
         ValueError: If no bars remain after reserving warm-up.
     """
     warmup_bars = max(config.data.warmup_bars, strategy.required_history)
-    feed = ReplayFeed(bars, warmup_bars)
+    feed = ReplayFeed(bars, warmup_bars, replay_start=replay_start)
     if feed.replay_length == 0:
         total = sum(len(series) for series in bars.values())
+        if replay_start is not None:
+            raise ValueError(
+                f'No bars left to replay: {total} bars loaded but none are dated '
+                f'{replay_start:%Y-%m-%d} or later.'
+            )
         raise ValueError(
             f'No bars left to replay: {total} bars loaded but {warmup_bars} are reserved '
             'for warm-up. Increase --count, or lower data.warmup_bars in the config.'
@@ -153,6 +180,7 @@ def run_backtest(
     # the same arrangement as live trading. See `PaperBroker.portfolio`.
     portfolio = Portfolio(cash=config.paper.starting_cash)
     curve: list[tuple[datetime, Decimal]] = []
+    exposure: list[tuple[datetime, Decimal]] = []
 
     engine = TradingEngine(
         strategy=strategy,
@@ -160,7 +188,7 @@ def run_backtest(
         broker=broker,
         portfolio=portfolio,
         config=config,
-        on_batch_processed=lambda bars, pf: curve.append((bars[0].timestamp, pf.equity)),
+        on_batch_processed=lambda bars, pf: _sample(curve, exposure, bars[0].timestamp, pf),
         reference=reference,
     )
     engine.set_context(StrategyContext(portfolio, params or {}, symbols=feed.symbols))
@@ -174,7 +202,20 @@ def run_backtest(
     # Signal handlers are the caller's business here; a backtest is not a session.
     engine.run(install_signal_handlers=False)
 
-    return _summarise(portfolio, curve, timespan)
+    stats = _summarise(portfolio, curve, timespan)
+    stats.exposure_curve = exposure
+    return stats
+
+
+def _sample(
+    curve: list[tuple[datetime, Decimal]],
+    exposure: list[tuple[datetime, Decimal]],
+    stamp: datetime,
+    portfolio: Portfolio,
+) -> None:
+    """Record equity and gross exposure for one replayed timestamp."""
+    curve.append((stamp, portfolio.equity))
+    exposure.append((stamp, portfolio.gross_exposure))
 
 
 def _summarise(

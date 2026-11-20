@@ -461,6 +461,8 @@ class BacktestStats:
     total_commission: Decimal = ZERO
     total_dividends: Decimal = ZERO
     equity_curve: list[tuple[datetime, Decimal]] = field(default_factory=list)
+    exposure_curve: list[tuple[datetime, Decimal]] = field(default_factory=list)
+    """Gross position value at each equity-curve timestamp."""
     trades: list[ClosedTrade] = field(default_factory=list)
     """Every round trip closed during the replay, in closing order."""
     open_positions: list[Position] = field(default_factory=list)

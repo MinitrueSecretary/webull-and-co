@@ -381,6 +381,15 @@ class TradingEngine:
                 total += entry.quantity * entry.risk_per_share
         return total
 
+    def _pending_entry_cost(self) -> Decimal:
+        """Cash committed to entries that have been submitted but not yet filled."""
+        total = ZERO
+        for symbol, entry in self._entries.items():
+            price = self._last_price.get(symbol)
+            if not entry.opened and price is not None:
+                total += entry.quantity * price
+        return total
+
     def _refresh_entries(self) -> None:
         """Retire entry records whose position has closed or whose order is gone."""
         working_buys: set[str] | None = None
@@ -414,10 +423,12 @@ class TradingEngine:
         ):
             return trade_signal
 
+        # Entries submitted but not yet filled have not left the cash balance, so
+        # without this every entry in a batch would be sized against the same cash.
         result = size_position(
             self._config.sizing,
             equity=self._portfolio.equity,
-            cash=self._portfolio.cash,
+            cash=self._portfolio.cash - self._pending_entry_cost(),
             price=reference,
             risk_per_share=trade_signal.risk_per_share,
             risk_per_trade_pct=self._risk_per_trade_pct(),

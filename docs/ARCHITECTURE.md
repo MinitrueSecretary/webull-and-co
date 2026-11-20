@@ -47,7 +47,8 @@ src/wbtrader/
 │   ├── base.py            Strategy contract + StrategyContext (read-only view)
 │   ├── indicators.py      SMA, EMA, RSI, ATR, Highest/Lowest, ROC, Lag, RollingStdev, ...
 │   ├── registry.py        @register, auto-discovery, get_strategy()
-│   └── sma_crossover.py   sample strategy
+│   ├── sma_crossover.py   sample strategy
+│   └── tfms.py            Trend-Filtered Momentum Swing (cross-sectional, daily)
 │
 ├── broker/                how orders get executed
 │   ├── base.py            Broker protocol + build_broker()
@@ -63,11 +64,14 @@ src/wbtrader/
     ├── brake.py           drawdown brake (equity high-water-mark state machine)
     ├── stops.py           StopManager: protective stop orders
     ├── backtest.py        ReplayFeed + run_backtest() + stats
+    ├── metrics.py         pure performance maths: CAGR, Sharpe, Sortino, drawdown, beta, ...
+    ├── comparison.py      strategy vs SPY and 60/40, sub-periods, years: the report
     └── report.py          trade-by-trade CSV/JSON report from a backtest
 ```
 
 Config files live in `config/`: `strategies.yaml` (execution, paper, data, risk,
-sizing, strategies) and `universe.yaml` (ETFs, extras, exclusions).
+sizing, strategies), `universe.yaml` (ETFs, extras, exclusions) and `tfms.yaml`
+(a complete config for backtesting TFMS).
 
 ## Dependency rules
 
@@ -92,7 +96,7 @@ cli ─► trading ─► strategy ─► (core)
 | `data` | `core`, `api`, `reference.models` | `trading`, `strategy`, `broker` |
 | `reference` (other modules) | `core`, `data.db`, `reference.models` | `trading`, `strategy`, `broker` |
 | `broker` | `core`, `api`, `trading.portfolio` | `trading.engine`, `strategy`, `data` |
-| `strategy` | `core`; `trading.portfolio` and `reference.view` for type-checking only | `api`, `broker`, `data` |
+| `strategy` | `core`, `reference.models`; `trading.portfolio` and `reference.view` for type-checking only | `api`, `broker`, `data` |
 | `trading` | everything below it | `cli` |
 
 `data.db` stores the universe tables, so it imports the record types from
@@ -198,6 +202,9 @@ total-return view agrees with Yahoo's own adjusted close to within about 0.05%.
   missing against SPY's calendar, are **stored and recorded**.
 * `require_fresh()` fails a run if more than a set share of symbols lack the
   latest bar.
+* A backtest's `--start` is the first date to *trade*: the CLI loads
+  `required_history` bars before it (`warmup_start()`) and passes the date to
+  `ReplayFeed` as `replay_start`, so the equity curve and statistics begin there.
 * `data.cache.load_bars()` is store-first. A request is *covered* once the store
   has been asked for data from at least that start date (so a late-listed ticker
   is not re-downloaded every run), or holds at least `count` bars. It does not
@@ -245,8 +252,9 @@ total-return view agrees with Yahoo's own adjusted close to within about 0.05%.
 ### Sizing and portfolio-level risk
 
 * `sizing.py`: an entry with `risk_per_share` and no quantity is sized as
-  `floor(equity x risk% / R)`, capped by `max_position_pct` and cash, and skipped
-  below `min_position_value`. An explicit `target_quantity` is used as given.
+  `floor(equity x risk% / R)`, capped by `max_position_pct` and by cash **less the
+  cost of entries submitted but not yet filled** (so several entries in one batch
+  cannot each spend the same cash), and skipped below `min_position_value`. An explicit `target_quantity` is used as given.
 * `risk.py` still checks notional, order count and daily loss on every order.
   Orders that **open a position** also get an `EntryContext` and are checked
   against: the drawdown brake, a duplicate working entry, `max_positions`,
@@ -300,7 +308,7 @@ cannot be loaded instead of aborting.
 | `update.py` | `update_symbols()`, `stale_symbols()`, `require_fresh()`. |
 | `validate.py` | `split_hard_failures()` and `soft_findings()`. |
 | `adjust.py` | `PriceView`, `adjustment_factors()`, `apply_view()`. |
-| `cache.py` | `load_bars()` / `load_bars_multi()` / `read_series()`: store-first loading, with `DataSource` for the fallback. |
+| `cache.py` | `load_bars()` / `load_bars_multi()` / `read_series()`: store-first loading, with `DataSource` for the fallback; `warmup_start()` works out how far before a start date to load. |
 | `store.py` | CSV read/write, used by `data export`. |
 
 ### `reference/`
@@ -321,6 +329,7 @@ cannot be loaded instead of aborting.
 | `indicators.py` | Incremental indicators: O(1) update per bar. `ATR` takes a whole candle; the rest take one value. |
 | `registry.py` | `@register('name')`; `discover()` imports every module in the package, so a new file is picked up automatically. |
 | `sma_crossover.py` | Example long-only moving-average crossover. |
+| `tfms.py` | `TrendMomentumSwing` and `TfmsParams`. Signals use `adj_close`; stops, sizing and limit prices use raw split-adjusted prices. Per-symbol `_State` holds the streaming indicators; `exit_reason()` is a pure function of a position and today's readings. Version 1 omits the earnings rule, cash parking, defensive rotation and T+1 cash. |
 
 ### `broker/`
 | File | Purpose |
@@ -340,7 +349,9 @@ cannot be loaded instead of aborting.
 | `brake.py` | `DrawdownBrake`. |
 | `stops.py` | `StopManager`. |
 | `report.py` | `build_rows()` / `write_report()`: one row per round trip (plus still-open positions) with times, prices, gross/net P&L, dividends, commission, excursions and entry/exit reasons. |
-| `backtest.py` | `ReplayFeed` (batches by timestamp), `run_backtest()` using the real engine with `PaperBroker`; the equity curve is sampled once per timestamp, so annualised stats do not scale with the number of symbols. |
+| `metrics.py` | Pure functions over `(timestamp, value)` series: returns, calendar-span CAGR, risk-free-adjusted Sharpe and Sortino, drawdown depth and duration, Calmar, beta and correlation, constant-mix blending, yearly and windowed slices, exposure and turnover. |
+| `comparison.py` | `build_comparison()` / `format_comparison()`: the strategy next to SPY and a 60/40 SPY/IEF mix, with sub-period and per-year tables. The CLI fetches SPY, IEF and `^IRX` through the store. |
+| `backtest.py` | `ReplayFeed` (batches by timestamp; warm-up by bar count or, with `replay_start`, by date, so a late-listed symbol simply has none), `run_backtest()` using the real engine with `PaperBroker`; the equity curve is sampled once per timestamp, so annualised stats do not scale with the number of symbols. |
 
 ## Where to add things
 

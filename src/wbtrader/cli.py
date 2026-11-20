@@ -29,9 +29,9 @@ from wbtrader.core.config import AppConfig, StrategyConfig, load_config, load_se
 from wbtrader.core.enums import Category, OrderType, Side, Timespan
 from wbtrader.core.errors import WbTraderError
 from wbtrader.core.logging_setup import configure_logging
-from wbtrader.core.models import OrderRequest
+from wbtrader.core.models import BacktestStats, OrderRequest
 from wbtrader.data.adjust import PriceView
-from wbtrader.data.cache import DataSource, load_bars_multi, read_series
+from wbtrader.data.cache import DataSource, load_bars_multi, read_series, warmup_start
 from wbtrader.data.db import MarketDB
 from wbtrader.data.feed import build_feed
 from wbtrader.data.store import DEFAULT_DATA_DIR, write_bars
@@ -45,6 +45,7 @@ from wbtrader.reference.view import ReferenceData
 from wbtrader.strategy.base import Strategy, StrategyContext
 from wbtrader.strategy.registry import available, get_strategy
 from wbtrader.trading.backtest import format_stats, run_backtest
+from wbtrader.trading.comparison import build_comparison, format_comparison
 from wbtrader.trading.engine import TradingEngine
 from wbtrader.trading.portfolio import Portfolio
 from wbtrader.trading.report import SUPPORTED_SUFFIXES, write_report
@@ -92,6 +93,17 @@ DataSourceOption = Annotated[
 DataDirOption = Annotated[
     Path,
     typer.Option('--data-dir', help='Folder holding downloaded bars.'),
+]
+BacktestStartOption = Annotated[
+    datetime | None,
+    typer.Option(
+        '--start',
+        formats=['%Y-%m-%d'],
+        help=(
+            'First date to trade (YYYY-MM-DD). Earlier bars are loaded automatically '
+            "as warm-up for the strategy's lookbacks. Overrides --count."
+        ),
+    ),
 ]
 StartOption = Annotated[
     datetime | None,
@@ -141,6 +153,58 @@ def _client() -> WebullClient:
         typer.secho(str(exc), fg=typer.colors.RED, err=True)
         raise typer.Exit(code=2) from exc
     return WebullClient(settings)
+
+
+def _comparison_text(
+    stats: BacktestStats,
+    *,
+    source: DataSource,
+    data_dir: Path,
+    timespan: Timespan,
+    risk_free: str,
+) -> str:
+    """Build the benchmark comparison, fetching SPY, IEF and the risk-free series as needed.
+
+    Args:
+        stats: The completed backtest.
+        source: Where bars come from; adjusted benchmarks need the yfinance store.
+        data_dir: Folder holding the market-data store.
+        timespan: Bar interval.
+        risk_free: Ticker of the risk-free yield series.
+
+    Returns:
+        The comparison report, or a one-line explanation if it cannot be built.
+    """
+    if not stats.equity_curve:
+        return ''
+    if source is not DataSource.YFINANCE:
+        return '\nBenchmark comparison needs --source yfinance (dividend-adjusted prices).'
+
+    wanted = ['SPY', 'IEF', risk_free]
+    failures: dict[str, str] = {}
+    try:
+        loaded = load_bars_multi(
+            wanted,
+            source=source,
+            data_dir=data_dir,
+            timespan=timespan,
+            start=stats.equity_curve[0][0],
+            view=PriceView.TOTAL_RETURN,
+            failures=failures,
+        )
+    except WbTraderError as exc:
+        return f'\nBenchmark comparison skipped: {exc}'
+
+    series = {sym: [(b.timestamp, float(b.close)) for b in bars] for sym, bars in loaded.items()}
+    comparison = build_comparison(
+        stats,
+        {name: series.get(name, []) for name in ('SPY', 'IEF')},
+        risk_free_yields_pct=series.get(risk_free.upper()) or None,
+        periods_per_year=timespan.bars_per_year,
+    )
+    for symbol, reason in failures.items():
+        comparison.notes.append(f'{symbol} could not be loaded ({reason}).')
+    return format_comparison(comparison)
 
 
 def _load_reference(data_dir: Path) -> ReferenceData | None:
@@ -412,12 +476,22 @@ def backtest(
     ] = None,
     timespan: Annotated[Timespan, typer.Option(help='Bar interval.')] = Timespan.D,
     count: Annotated[int, typer.Option(help='Historical bars to load per symbol.')] = 500,
-    start: StartOption = None,
+    start: BacktestStartOption = None,
     category: Annotated[Category, typer.Option(help='Instrument category.')] = Category.US_STOCK,
     list_strategies: Annotated[
         bool,
         typer.Option('--list-strategies', '-l', help='List available strategies and exit.'),
     ] = False,
+    compare: Annotated[
+        bool,
+        typer.Option(
+            '--compare/--no-compare',
+            help='Compare with SPY and a 60/40 SPY/IEF mix, by sub-period and year.',
+        ),
+    ] = True,
+    risk_free: Annotated[
+        str, typer.Option('--risk-free', help='Ticker of the risk-free yield series, in percent.')
+    ] = '^IRX',
     report: Annotated[
         Path | None,
         typer.Option(
@@ -466,7 +540,14 @@ def backtest(
     tolerant = len(entry.symbols) > _TOLERANT_ABOVE
     failures: dict[str, str] = {}
 
-    what = f'bars since {start:%Y-%m-%d}' if start else f'{count} bars'
+    replay_start = _as_utc(start)
+    load_start = (
+        warmup_start(replay_start, timespan, instance.required_history) if replay_start else None
+    )
+    if replay_start and load_start:
+        what = f'bars from {load_start:%Y-%m-%d} (trading from {replay_start:%Y-%m-%d})'
+    else:
+        what = f'{count} bars'
     names = (
         ', '.join(entry.symbols)
         if len(entry.symbols) <= _TOLERANT_ABOVE
@@ -480,7 +561,7 @@ def backtest(
             data_dir=data_dir,
             timespan=timespan,
             count=count,
-            start=_as_utc(start),
+            start=load_start,
             category=category,
             refresh=refresh,
             client_factory=_client,
@@ -513,6 +594,7 @@ def backtest(
             params=entry.params,
             timespan=timespan,
             reference=reference,
+            replay_start=replay_start,
         )
     except ValueError as exc:
         typer.secho(str(exc), fg=typer.colors.RED, err=True)
@@ -520,6 +602,16 @@ def backtest(
 
     typer.echo('')
     typer.echo(format_stats(stats))
+    if compare:
+        typer.echo(
+            _comparison_text(
+                stats,
+                source=source,
+                data_dir=data_dir,
+                timespan=timespan,
+                risk_free=risk_free,
+            )
+        )
 
     if report is not None:
         try:

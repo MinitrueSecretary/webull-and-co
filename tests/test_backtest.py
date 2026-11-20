@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+from datetime import timedelta
 from decimal import Decimal
 
 import pytest
@@ -164,3 +166,44 @@ class TestFormatStats:
             'Win rate',
         ):
             assert label in report
+
+
+class TestDateBasedReplay:
+    def test_bars_before_the_start_are_warmup_and_the_rest_replay(self) -> None:
+        bars = make_series([float(i + 1) for i in range(20)])
+        start = bars[8].timestamp
+        feed = ReplayFeed({'TEST': bars}, replay_start=start)
+        assert feed.replay_length == 12
+        assert len(feed.warmup(100)['TEST']) == 8
+        assert next(iter(feed.stream())).timestamp == start
+
+    def test_a_symbol_listed_after_the_start_has_no_warmup(self) -> None:
+        early = make_series([1.0] * 10, symbol='AAA')
+        late = make_series([1.0] * 4, symbol='BBB')
+        late = [replace(b, timestamp=b.timestamp + timedelta(days=6)) for b in late]
+        feed = ReplayFeed({'AAA': early, 'BBB': late}, replay_start=early[5].timestamp)
+        assert len(feed.warmup(100)['AAA']) == 5
+        assert feed.warmup(100)['BBB'] == []
+        assert feed.replay_length == 5 + 4
+
+    def test_the_equity_curve_begins_at_the_start_date(self, config: AppConfig) -> None:
+        bars = make_series(trending_series(120))
+        start = bars[60].timestamp
+        stats = run_backtest(
+            SmaCrossoverStrategy(fast_period=3, slow_period=8),
+            {'TEST': bars},
+            config,
+            replay_start=start,
+        )
+        assert stats.equity_curve[0][0] == start
+        assert len(stats.equity_curve) == 60
+
+    def test_a_start_after_all_the_data_is_a_clear_error(self, config: AppConfig) -> None:
+        bars = make_series(trending_series(30))
+        with pytest.raises(ValueError, match='none are dated'):
+            run_backtest(
+                SmaCrossoverStrategy(fast_period=3, slow_period=8),
+                {'TEST': bars},
+                config,
+                replay_start=bars[-1].timestamp + timedelta(days=5),
+            )

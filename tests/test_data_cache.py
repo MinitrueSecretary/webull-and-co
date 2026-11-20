@@ -158,3 +158,13 @@ def test_history_paging_sends_epoch_millis_end_time() -> None:
     assert client.end_times[0] is None
     assert client.end_times[1] is not None
     assert client.end_times[1].isdigit()
+
+
+def test_warmup_start_reaches_back_far_enough_for_the_bars_needed() -> None:
+    from wbtrader.data.cache import warmup_start
+
+    start = datetime(2020, 1, 1, tzinfo=UTC)
+    earlier = warmup_start(start, Timespan.D, 260)
+    # 260 trading days is about 365 calendar days; the estimate must exceed that.
+    assert (start - earlier).days > 400
+    assert warmup_start(start, Timespan.D, 0) == start

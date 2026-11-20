@@ -1,0 +1,70 @@
+# Trend-Filtered Momentum Swing (TFMS): a complete config for backtesting it.
+#
+#   uv run python main.py universe refresh
+#   uv run python main.py universe symbols --tag sp500 --tag etf --tag extra > universe.txt
+#   uv run python main.py data update --symbols-file universe.txt --start 2004-01-01
+#   uv run python main.py backtest -s tfms --config config/tfms.yaml --source yfinance \
+#       --start 2015-01-01 -r tfms_trades.csv
+#
+# Design: docs/STRATEGY_TREND_MOMENTUM_SWING.md. Every parameter below is a starting
+# point to validate, not a tuned value.
+
+log_level: INFO
+
+execution:
+  mode: paper
+  preview: true
+  default_order_type: MARKET
+  limit_offset_bps: 5
+
+paper:
+  starting_cash: 10000
+  slippage_bps: 10             # the design doc's assumption, per side
+  commission_pct: 0            # SET THIS to your broker's real commission schedule
+  commission_per_share: 0
+  commission_minimum: 0
+
+data:
+  feed: polling
+  category: US_STOCK
+  timespan: D
+  warmup_bars: 260
+
+risk:
+  # Order-level limits are off: sizing, the position cap and heat bound the risk.
+  max_order_notional: null
+  max_position_notional: null
+  max_gross_exposure: null
+  max_open_orders: null
+  max_orders_per_day: null
+  max_daily_loss: null
+  flatten_on_kill: true
+  allowed_symbols: []
+
+  # Portfolio-level limits from the design doc (section 5).
+  max_positions: 8
+  max_heat_pct: 5
+  max_per_sector: 2
+  drawdown_brake:
+    reduce_at: 10
+    halt_entries_at: 15
+    restore_below: 7
+    reduced_risk_pct: 0.40
+    reduced_max_positions: 5
+    cooldown_bars: 20
+
+sizing:
+  risk_per_trade_pct: 0.75
+  max_position_pct: 20
+  min_position_value: 500
+
+strategies:
+  tfms:
+    strategy: tfms
+    enabled: true
+    symbols: ['@sp500', '@extra', '@etf']   # every symbol ever in these groups
+    params:
+      rank_threshold: 0.90
+      stop_atr: 2.5
+      trail_atr: 3.0
+      enable_breakout: 1            # set 0 to see whether breakouts add value after costs

@@ -343,3 +343,20 @@ class TestDayClock:
         )
         assert len(broker.order_history()) == 2
         assert engine.portfolio.quantity_of('AAA') == 0
+
+
+class TestPendingEntryCash:
+    def test_a_second_entry_in_the_same_batch_is_sized_against_the_remaining_cash(self) -> None:
+        # Risk budget and position cap are wide open, so cash is the only limit.
+        sizing = SizingConfig(
+            risk_per_trade_pct=D(100), max_position_pct=D(100), min_position_value=D(0)
+        )
+        engine, _, _ = run(
+            {0: [entry('AAA', risk='1'), entry('BBB', risk='1')]},
+            {'AAA': 50.0, 'BBB': 50.0},
+            sizing=sizing,
+            cash=10_000,
+        )
+        assert engine.portfolio.quantity_of('AAA') == D(200)  # all $10,000
+        assert engine.portfolio.quantity_of('BBB') == 0
+        assert engine.portfolio.cash >= 0

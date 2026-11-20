@@ -266,6 +266,41 @@ than the cash on hand and get the order rejected.
 
 ---
 
+## The TFMS strategy
+
+[`tfms.py`](src/wbtrader/strategy/tfms.py) implements the Trend-Filtered Momentum
+Swing design in [docs/STRATEGY_TREND_MOMENTUM_SWING.md](docs/STRATEGY_TREND_MOMENTUM_SWING.md)
+for daily bars: it ranks a liquid universe by volatility-adjusted momentum, buys
+leaders in a clean uptrend on a pullback or breakout, sizes each trade by
+volatility, and exits on a stop, a trend break, weekly rank decay or a time stop.
+SPY trend and market breadth gate new entries.
+
+```bash
+uv run python main.py universe refresh
+uv run python main.py universe symbols --tag sp500 --tag etf --tag extra > universe.txt
+uv run python main.py data update --symbols-file universe.txt --start 2004-01-01   # ~3 minutes
+uv run python main.py backtest -s tfms --config config/tfms.yaml --source yfinance \
+    --start 2015-01-01 -r tfms_trades.csv
+```
+
+[`config/tfms.yaml`](config/tfms.yaml) is a complete config for it, with the
+portfolio-level limits from the design doc. A backtest over the full S&P 500 plus
+ETFs takes about a minute and about 2 GB of memory.
+
+**This is version 1, and a first result is a smoke test of the plumbing, not
+evidence about the strategy.** Not yet implemented: the earnings rule, parking
+idle cash in short Treasuries (so cash earns nothing, which is a large drag when
+only a third of equity is invested), rotation into defensive ETFs in a
+risk-off regime, T+1 settled-cash tracking, and splitting results by market
+regime or by entry setup. Results before the mid-2010s are also flattered
+by survivorship bias (see [The universe](#the-universe)). Weekly rank decay runs
+on Fridays, so a week whose Friday is a market holiday skips its review.
+
+Parameters are in `TfmsParams` and settable under `params:` in the config; an
+unknown name is rejected rather than ignored.
+
+---
+
 ## Safety
 
 Four independent layers, all on by default.
@@ -366,10 +401,12 @@ uv run python main.py backtest -s sma_crossover --symbols SPY,QQQ --source yfina
 | Option | Meaning |
 |---|---|
 | `--count N` | Latest N bars per symbol (default 500) |
-| `--start YYYY-MM-DD` | Everything since that date; overrides `--count` |
+| `--start YYYY-MM-DD` | First date to **trade**; overrides `--count`. Earlier bars are loaded automatically as warm-up for the strategy's lookbacks (its `required_history`), so statistics start on that date |
 | `--source webull\|yfinance` | Where to download from when the store does not already cover the request (default `webull`) |
 | `--data-dir PATH` | Folder holding `market.db` (default `data`) |
 | `--refresh` | Ignore what is stored and download again |
+| `--compare` / `--no-compare` | Print the benchmark comparison (default on, needs `--source yfinance`) |
+| `--risk-free TICKER` | Risk-free yield series, in percent (default `^IRX`, the 13-week bill) |
 | `-r FILE` | Write the trade-by-trade report |
 
 Backtests are **store-first**: if the local store already covers the request,
@@ -382,6 +419,13 @@ checked — a backtest should not change because the market moved; use
 A symbol list can use tokens such as `@sp500` or `@etf`, which expand to every
 symbol ever in that group. For lists over 12 symbols, symbols that cannot be
 loaded are skipped and reported instead of aborting the run.
+
+After the summary, a **comparison report** sets the strategy beside SPY buy-and-hold
+and a 60/40 SPY/IEF mix (rebalanced every period): total return, CAGR, volatility,
+Sharpe and Sortino on returns in excess of the risk-free rate, maximum drawdown and
+its longest duration, Calmar, average exposure, annual turnover, beta to and
+correlation with SPY, the doc's sub-periods, and a return for each calendar year.
+SPY, IEF and the risk-free series are fetched into the store if missing.
 
 Backtests fill and size on split-adjusted prices and credit dividends as cash, so
 income from bond funds shows up. Dividend cash is **not reinvested** unless the
@@ -536,7 +580,7 @@ mypy . --strict
 pytest --cov=src
 ```
 
-All three must pass. The suite is 435 tests and runs offline in about a second —
+All three must pass. The suite is 506 tests and runs offline in about a second —
 no network, no credentials, no SDK calls.
 
 The Webull SDK ships no type stubs, which is why `adapters.py` exists: it takes

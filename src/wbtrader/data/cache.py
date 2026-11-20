@@ -49,6 +49,22 @@ class DataSource(StrEnum):
 ClientFactory = Callable[[], WebullClient]
 
 
+def warmup_start(replay_start: datetime, timespan: Timespan, bars: int) -> datetime:
+    """Return how far before a replay start to load, so ``bars`` of history exist.
+
+    Args:
+        replay_start: First date that will be traded.
+        timespan: Bar interval.
+        bars: Warm-up bars the strategy needs (its ``required_history``).
+
+    Returns:
+        A start date with headroom for weekends and holidays.
+    """
+    if bars <= 0:
+        return replay_start
+    return estimate_start(timespan, bars, replay_start)
+
+
 def read_series(
     db: MarketDB,
     source: str,
